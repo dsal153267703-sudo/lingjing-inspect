@@ -152,7 +152,7 @@ func (a *agent) run(ctx context.Context) error {
 	a.offline = offline
 	a.pending = make(map[string]pendingExit)
 	a.client = &transport.Client{
-		URL: a.cfg.ManagerURL, Token: a.cfg.Token, CertPin: a.cfg.CertPin,
+		URL: a.cfg.ManagerURL, Token: a.cfg.Token, CertPin: a.cfg.CertPin, ExpectedDeviceSecret: a.secret,
 		Hello: a.hello, Handle: a.handle,
 		GuardAlive: a.guardAlive.Load,
 		OnError:    func(err error) { log.Printf("manager connection unavailable: %v", redact(err)) },

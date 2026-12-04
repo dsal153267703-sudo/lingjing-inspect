@@ -243,6 +243,9 @@ func (s *Supervisor) watch(ctx context.Context, address string, pid int, exited 
 }
 
 func (s *Supervisor) report(ctx context.Context, event auditlog.Event) error {
+	if event.Sequence == 0 || (event.Sequence == 1 && event.Previous != "") || (event.Sequence > 1 && len(event.Previous) != 64) {
+		return errors.New("missing signed WAL chain metadata")
+	}
 	target, err := url.Parse(s.Config.ManagerURL)
 	if err != nil || target.Scheme != "wss" || target.Host == "" {
 		return errors.New("invalid manager URL")
@@ -254,9 +257,11 @@ func (s *Supervisor) report(ctx context.Context, event auditlog.Event) error {
 	// device identity with the signed event so the guard-only HTTP fallback
 	// cannot be misattributed when its WebSocket session is unavailable.
 	body, err := json.Marshal(struct {
-		AgentID string `json:"agentId"`
+		AgentID     string `json:"agentId"`
+		WalSequence uint64 `json:"walSequence"`
+		WalPrevious string `json:"walPrevious"`
 		auditlog.Event
-	}{AgentID: s.Config.AgentID, Event: event})
+	}{AgentID: s.Config.AgentID, WalSequence: event.Sequence, WalPrevious: event.Previous, Event: event})
 	if err != nil {
 		return err
 	}

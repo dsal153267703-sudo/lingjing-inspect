@@ -4,8 +4,10 @@ package transport
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -36,18 +38,19 @@ type sessionWriter func(context.Context, any) error
 // Client never constructs a command or writes host files. Handle receives only
 // validated manager frames and returns typed upstream frames for transmission.
 type Client struct {
-	URL               string
-	Token             string
-	CertPin           string         // lower-case SHA-256 of the leaf certificate's raw DER bytes
-	RootCAs           *x509.CertPool // optional private trust roots, primarily for tests
-	Hello             func() (protocol.Hello, error)
-	Handle            func(context.Context, any) ([]any, error)
-	HeartbeatInterval time.Duration // zero means 10 seconds
-	GuardAlive        func() bool   // when set, a failed local guard pulse fails the session closed
-	OnError           func(error)
-	Outgoing          <-chan Outbound
-	activeMu          sync.RWMutex
-	active            sessionWriter
+	URL                  string
+	Token                string
+	CertPin              string         // lower-case SHA-256 of the leaf certificate's raw DER bytes
+	ExpectedDeviceSecret []byte         // optional trusted-enrollment key; welcome may confirm it, never rotate it
+	RootCAs              *x509.CertPool // optional private trust roots, primarily for tests
+	Hello                func() (protocol.Hello, error)
+	Handle               func(context.Context, any) ([]any, error)
+	HeartbeatInterval    time.Duration // zero means 10 seconds
+	GuardAlive           func() bool   // when set, a failed local guard pulse fails the session closed
+	OnError              func(error)
+	Outgoing             <-chan Outbound
+	activeMu             sync.RWMutex
+	active               sessionWriter
 }
 
 func (c *Client) Connected() bool {
@@ -85,6 +88,9 @@ func (c *Client) Validate() error {
 	}
 	if !pinPattern.MatchString(c.CertPin) {
 		return errors.New("invalid TLS certificate pin")
+	}
+	if c.ExpectedDeviceSecret != nil && len(c.ExpectedDeviceSecret) != 32 {
+		return errors.New("invalid expected device secret")
 	}
 	if c.Hello == nil {
 		return errors.New("missing hello source")
@@ -216,6 +222,12 @@ func (c *Client) RunOnce(ctx context.Context) error {
 	welcome, ok := frame.(protocol.Welcome)
 	if !ok || welcome.AgentID != hello.AgentID {
 		return errors.New("manager welcome identity mismatch")
+	}
+	if welcome.DeviceSecret != "" {
+		provided, err := base64.StdEncoding.DecodeString(welcome.DeviceSecret)
+		if err != nil || len(c.ExpectedDeviceSecret) != 32 || subtle.ConstantTimeCompare(provided, c.ExpectedDeviceSecret) != 1 {
+			return errors.New("manager device secret mismatch; refusing silent key rotation")
+		}
 	}
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		return err

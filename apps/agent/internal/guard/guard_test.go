@@ -183,6 +183,11 @@ func TestIncompleteIPCFrameDoesNotDelayKillEvidence(t *testing.T) {
 
 func TestGuardReportUsesHTTPSPinAndBearer(t *testing.T) {
 	secret := []byte(strings.Repeat("s", 32))
+	reports := make(chan struct {
+		Sequence  uint64
+		Previous  string
+		Signature string
+	}, 2)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/agents/v1/abnormal-exit" || r.Header.Get("Authorization") != "Bearer fixture-token" || r.Method != "POST" {
 			t.Errorf("wrong report request: %s %s", r.Method, r.URL)
@@ -190,15 +195,23 @@ func TestGuardReportUsesHTTPSPinAndBearer(t *testing.T) {
 			return
 		}
 		var report struct {
-			AgentID   string `json:"agentId"`
-			EventID   string `json:"eventId"`
-			EventType string `json:"eventType"`
+			AgentID     string `json:"agentId"`
+			EventID     string `json:"eventId"`
+			EventType   string `json:"eventType"`
+			Signature   string `json:"signature"`
+			WalSequence uint64 `json:"walSequence"`
+			WalPrevious string `json:"walPrevious"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.AgentID != "agent-a" || report.EventID == "" || report.EventType != "guard_detected_kill" {
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.AgentID != "agent-a" || report.EventID == "" || report.EventType != "guard_detected_kill" || len(report.Signature) != 64 {
 			t.Errorf("invalid guard report: %+v %v", report, err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		reports <- struct {
+			Sequence  uint64
+			Previous  string
+			Signature string
+		}{report.WalSequence, report.WalPrevious, report.Signature}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
@@ -218,6 +231,19 @@ func TestGuardReportUsesHTTPSPinAndBearer(t *testing.T) {
 	}
 	if err = s.report(context.Background(), event); err != nil {
 		t.Fatal(err)
+	}
+	if got := <-reports; got.Sequence != 1 || got.Previous != "" || got.Signature != event.Signature {
+		t.Fatalf("first WAL metadata was not transmitted: %+v", got)
+	}
+	second, err := log.Append("guard_detected_kill", map[string]any{"action": "second"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.report(context.Background(), second); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-reports; got.Sequence != 2 || got.Previous != event.Signature || got.Signature != second.Signature {
+		t.Fatalf("successor WAL metadata was not transmitted: %+v", got)
 	}
 	s.Config.CertPin = strings.Repeat("0", 64)
 	if err = s.report(context.Background(), event); err == nil {

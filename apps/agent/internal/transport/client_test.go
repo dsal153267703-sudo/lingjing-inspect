@@ -1,8 +1,10 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 
 func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 	var hellos, beats atomic.Int32
+	secret := bytes.Repeat([]byte{0x52}, 32)
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/ws/agent" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer fixture-token" {
@@ -45,7 +48,7 @@ func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 			return
 		}
 		hellos.Add(1)
-		if err := ws.WriteJSON(protocol.Welcome{T: "welcome", AgentID: "agent-a", ServerTime: 1}); err != nil {
+		if err := ws.WriteJSON(protocol.Welcome{T: "welcome", AgentID: "agent-a", ServerTime: 1, DeviceSecret: base64.StdEncoding.EncodeToString(secret)}); err != nil {
 			return
 		}
 		for {
@@ -64,7 +67,7 @@ func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
 	hello := protocol.Hello{T: "hello", AgentID: "agent-a", Hostname: "fixture", OSType: "linux", OSDistro: "fixture", OSArch: "amd64", IPAddrs: []string{}, AgentVersion: "1", GuardEnabled: true, BootID: "boot-a", PendingAudits: []protocol.PendingAudit{}}
-	c := Client{URL: "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/agent", Token: "fixture-token", CertPin: config.Fingerprint(srv.Certificate().Raw), RootCAs: roots, Hello: func() (protocol.Hello, error) { return hello, nil }, HeartbeatInterval: 10 * time.Millisecond}
+	c := Client{URL: "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/agent", Token: "fixture-token", CertPin: config.Fingerprint(srv.Certificate().Raw), ExpectedDeviceSecret: secret, RootCAs: roots, Hello: func() (protocol.Hello, error) { return hello, nil }, HeartbeatInterval: 10 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = c.RunOnce(ctx) // server intentionally closes after receiving a heartbeat
@@ -79,6 +82,43 @@ func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 	c.CertPin = strings.Repeat("0", 64)
 	if err := c.RunOnce(ctx); err == nil {
 		t.Fatal("wrong TLS pin accepted")
+	}
+}
+func TestWelcomeCannotSilentlyRotateProvisionedDeviceSecret(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x62}, 32)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		if _, _, err := ws.ReadMessage(); err != nil {
+			return
+		}
+		_ = ws.WriteJSON(protocol.Welcome{T: "welcome", AgentID: "agent-a", ServerTime: 1, DeviceSecret: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x63}, 32))})
+	}))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	c := Client{
+		URL: "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/agent", Token: "fixture-token",
+		CertPin: config.Fingerprint(srv.Certificate().Raw), RootCAs: roots, ExpectedDeviceSecret: secret,
+		Hello: func() (protocol.Hello, error) {
+			return protocol.Hello{T: "hello", AgentID: "agent-a", Hostname: "fixture", OSType: "linux", OSDistro: "fixture", OSArch: "amd64", IPAddrs: []string{}, AgentVersion: "1", BootID: "boot-a", PendingAudits: []protocol.PendingAudit{}}, nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.RunOnce(ctx); err == nil || !strings.Contains(err.Error(), "device secret mismatch") {
+		t.Fatalf("mismatched manager secret was accepted: %v", err)
+	}
+	if c.Connected() {
+		t.Fatal("mismatched secret established a session")
+	}
+	c.ExpectedDeviceSecret = nil
+	if err := c.RunOnce(ctx); err == nil || !strings.Contains(err.Error(), "device secret mismatch") {
+		t.Fatalf("unprovisioned transport accepted unsolicited manager secret: %v", err)
 	}
 }
 func TestManagerFrameNeverReachesHandlerBeforeWelcome(t *testing.T) {
