@@ -1,0 +1,27 @@
+[Unit]
+Description=SentinelInspect offline inspection manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sentinel-inspect
+Group=sentinel-inspect
+WorkingDirectory=/opt/sentinel-inspect
+Environment=SENTINEL_OFFLINE=1
+Environment=SENTINEL_HOST=0.0.0.0
+Environment=SENTINEL_DATA_DIR=/var/lib/sentinel-inspect
+Environment=SENTINEL_WEBUI_DIST=/opt/sentinel-inspect/app/apps/webui/dist
+Environment=SENTINEL_AGENT_DOWNLOADS=/opt/sentinel-inspect/agent-downloads
+ExecStart=/opt/sentinel-inspect/run.sh --offline --port 7777 --gateway-port 8443
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/sentinel-inspect
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

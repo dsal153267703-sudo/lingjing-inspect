@@ -1,0 +1,21 @@
+{
+	"version": 1,
+	"rules": [
+		{
+			"id": "offline-service-version",
+			"category": "主机基线",
+			"title": "服务版本只读核验",
+			"description": "读取已安装服务版本用于人工对照排查通知，不自动认定漏洞。",
+			"probeKey": "service_version",
+			"tags": ["offline", "readonly", "version"]
+		},
+		{
+			"id": "offline-listening-port",
+			"category": "主机基线",
+			"title": "监听端口只读核验",
+			"description": "读取本机监听端口及关联进程，作为管理员复核证据。",
+			"probeKey": "port_listen_check",
+			"tags": ["offline", "readonly", "port"]
+		}
+	]
+}
