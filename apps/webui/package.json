@@ -1,0 +1,24 @@
+{
+	"name": "@sentinel-inspect/webui",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "vite build",
+		"typecheck": "tsc --noEmit -p tsconfig.json"
+	},
+	"dependencies": {
+		"@ant-design/cssinjs": "2.1.2",
+		"@ant-design/icons": "6.3.4",
+		"@ant-design/pro-components": "3.1.15-8",
+		"antd": "6.6.8",
+		"dayjs": "1.11.23",
+		"react": "19.3.0",
+		"react-dom": "19.3.0"
+	},
+	"devDependencies": {
+		"@types/react": "19.3.0",
+		"@types/react-dom": "19.3.0",
+		"@vitejs/plugin-react": "6.1.2",
+		"vite": "8.3.4"
+	}
+}

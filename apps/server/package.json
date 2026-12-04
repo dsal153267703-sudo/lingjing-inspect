@@ -1,0 +1,20 @@
+{
+	"name": "@sentinel-inspect/server",
+	"private": true,
+	"type": "module",
+	"main": "./dist/index.js",
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"typecheck": "tsc --noEmit -p tsconfig.json"
+	},
+	"dependencies": {
+		"exceljs": "4.4.0",
+		"mammoth": "1.13.0",
+		"unpdf": "2.2.3",
+		"ws": "8.22.0",
+		"zod": "4.6.7"
+	},
+	"devDependencies": {
+		"@types/ws": "8.18.2"
+	}
+}
