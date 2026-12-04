@@ -116,7 +116,7 @@ SBOM 匹配先基于名称、PURL/CPE 与 SemVer/RPM EVR/Debian 区间保守判�
 
 ### 无管理员 Cookie 的责任人填报
 
-浏览器填报页 `GET /fill/:token` 由 Step 5 构建的同源 `webui/dist` 承载；Step 4 提供下表的业务 API，前端未构建时页面可能暂不可用。令牌为 32 字节 CSPRNG 随机值的 43 字符 base64url 表示，只查 SHA-256 映射的**单条派单**；不存在、跨系统猜测或截止后访问均失败，不得用 URL 参数指定别的系统 ID。
+浏览器填报页 `GET /fill/:token` 由同源 `webui/dist/fill.html` 的独立轻量入口承载（不加载管理员导航与登录代码）；服务器仅对该入口直接引用的构建后 `/assets/*` 文件放行 gate，管理端脚本仍受 gate 保护。令牌为 32 字节 CSPRNG 随机值的 43 字符 base64url 表示，只查 SHA-256 映射的**单条派单**；不存在、跨系统猜测或截止后访问均失败，不得用 URL 参数指定别的系统 ID。
 
 | 方法与路径 | 请求 | 成功响应 |
 | --- | --- | --- |
@@ -140,6 +140,7 @@ SBOM 匹配先基于名称、PURL/CPE 与 SemVer/RPM EVR/Debian 区间保守判�
 | `GET /api/campaigns/:id/ledger` | 无正文 | 4 Sheet `.xlsx` 附件：概览统计、系统及整改明细、误报漏报复核、终端异常退出审计 |
 | `POST /api/campaigns/:id/report` | 无正文 | 201 `InspectionReport`；可用 `reporter` 模型生成 `builtin-inspection-summary` 初稿，归档于同一库 |
 | `GET /api/reports`、`GET /api/reports/:id` | 列表分页 | `{reports:[InspectionReport]}` 或单条（包含 Markdown/HTML 正文） |
+| `PATCH /api/reports/:id` | `{title?,markdown_content?}`，至少一项 | 更新归档初稿；服务端重新转义并生成 `html_content`，不接受客户端 HTML |
 
 报告、台账不会把 AI 疑似标注当终审。只读复测输出仅作取证；**自动复测不会自动判定整改闭环**，仍须管理员完成最终复核。
 

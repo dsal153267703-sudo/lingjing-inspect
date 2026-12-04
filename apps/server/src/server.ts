@@ -174,6 +174,16 @@ function serveStatic(response: ServerResponse, pathname: string, webuiDist: stri
 	noCacheFile(response, realSelected, mime[extension] ?? "application/octet-stream");
 	return true;
 }
+function publicFillAssets(webuiDist: string): Set<string> {
+	const entry = join(webuiDist, "fill.html");
+	if (!existsSync(entry)) return new Set();
+	const html = readFileSync(entry, "utf8");
+	const paths = new Set<string>();
+	for (const match of html.matchAll(/(?:src|href)="(\/assets\/[A-Za-z0-9_.-]+)"/g)) {
+		if (match[1]) paths.add(match[1]);
+	}
+	return paths;
+}
 async function listen(server: NodeServer, port: number, host: string): Promise<number> {
 	await new Promise<void>((accept, reject) => {
 		server.once("error", reject);
@@ -217,6 +227,7 @@ export function createManagerServer(
 	const exitAuth = new AgentExitAuth(store);
 	const consoleWs = new WebSocketServer({ noServer: true, maxPayload: maxJsonBytes });
 	const limiter = createLoginLimiter();
+	const fillAssets = publicFillAssets(config.webuiDist);
 	const notified = new Set<string>();
 	const broadcast = (event: object): void => {
 		const body = JSON.stringify(event);
@@ -446,17 +457,22 @@ export function createManagerServer(
 			response.end();
 			return;
 		}
+		if (request.method === "GET" && fillAssets.has(pathname) && serveStatic(response, pathname, config.webuiDist))
+			return;
 		if (!isGateExempt(pathname) && !hasGate(config.gateToken, request.headers)) throw new HttpFailure(404, "Not Found");
 		if (await handlePublic(request, response, pathname)) return;
 		if (await business.handlePublic(request, response, pathname)) return;
 		if (pathname.startsWith("/api/fill/") || pathname.startsWith("/fill/")) {
 			if (
 				request.method === "GET" &&
-				pathname.startsWith("/fill/") &&
-				serveStatic(response, pathname, config.webuiDist)
+				/^\/fill\/[A-Za-z0-9_-]{43}\/?$/.test(pathname) &&
+				serveStatic(response, "/fill.html", config.webuiDist)
 			)
 				return;
-			throw new HttpFailure(404, "Fill workflow is not installed yet");
+			throw new HttpFailure(
+				404,
+				pathname.startsWith("/api/fill/") ? "Fill workflow is not installed yet" : "Fill page not found",
+			);
 		}
 		if (pathname === "/api/auth/setup" && request.method === "POST") {
 			if (auth) throw new HttpFailure(409, "Administrator already configured");

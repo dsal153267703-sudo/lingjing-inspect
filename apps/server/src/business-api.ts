@@ -7,7 +7,7 @@ import type { createAgentStore } from "./agent-store.js";
 import { DispatchService } from "./agents/dispatch-service.js";
 import { createNotice, storedNoticeSchema } from "./agents/notice-extractor.js";
 import { RemediationService } from "./agents/remediation-cron.js";
-import { archiveInspectionSummary, exportInspectionLedger } from "./agents/report-exporter.js";
+import { archiveInspectionSummary, exportInspectionLedger, renderSafeMarkdown } from "./agents/report-exporter.js";
 import { importRuleBundle } from "./agents/rules-bundle.js";
 import { createLlmSemanticMatcher, importSbomDocument, ingestAgentSbom, matchCampaign } from "./agents/sbom-matcher.js";
 import { finalizeTriage, triageCampaign } from "./agents/triage-engine.js";
@@ -704,6 +704,36 @@ export function createBusinessApi(options: BusinessApiOptions) {
 			return true;
 		}
 		const reportId = idPath(pathname, "/api/reports");
+		if (reportId && readMethod(request, "PATCH")) {
+			found(reports.get(reportId), "Report");
+			const input = z
+				.strictObject({
+					title: z.string().trim().min(1).max(256).optional(),
+					markdown_content: z
+						.string()
+						.max(1024 * 1024)
+						.optional(),
+				})
+				.refine((value) => value.title !== undefined || value.markdown_content !== undefined)
+				.parse(await jsonBody(request, 2 * 1024 * 1024));
+			send(
+				response,
+				200,
+				found(
+					reports.update(reportId, {
+						...(input.title !== undefined ? { title: input.title } : {}),
+						...(input.markdown_content !== undefined
+							? {
+									markdown_content: input.markdown_content,
+									html_content: renderSafeMarkdown(input.markdown_content),
+								}
+							: {}),
+					}),
+					"Report",
+				),
+			);
+			return true;
+		}
 		if (reportId && readMethod(request, "GET")) {
 			send(response, 200, found(reports.get(reportId), "Report"));
 			return true;

@@ -56,7 +56,17 @@ async function fixture(): Promise<Fixture> {
 		config.host = "127.0.0.1";
 		config.webuiDist = join(dir, "webui");
 		mkdirSync(config.webuiDist);
-		writeFileSync(join(config.webuiDist, "index.html"), "<!doctype html><title>SentinelInspect fixture</title>");
+		writeFileSync(
+			join(config.webuiDist, "index.html"),
+			'<!doctype html><title>SentinelInspect fixture</title><script src="/assets/admin.js"></script>',
+		);
+		writeFileSync(
+			join(config.webuiDist, "fill.html"),
+			'<!doctype html><title>Public fill fixture</title><script src="/assets/fill.js"></script>',
+		);
+		mkdirSync(join(config.webuiDist, "assets"));
+		writeFileSync(join(config.webuiDist, "assets", "fill.js"), "export const fill = true;");
+		writeFileSync(join(config.webuiDist, "assets", "admin.js"), "export const admin = true;");
 		manager = createManagerServer(config);
 		const { port } = await manager.listen();
 		const value = { dir, manager, origin: `https://127.0.0.1:${port}`, sockets: [] };
@@ -209,6 +219,14 @@ describe("manager HTTP/WSS integration", () => {
 		const fill = await request(f, "/api/fill/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
 		expect(fill.status).toBe(404);
 		expect(fill.body).toEqual({ error: "Fill workflow is not installed yet" });
+		const fillToken = "A".repeat(43);
+		const fillPage = await request(f, `/fill/${fillToken}`);
+		expect(fillPage.status).toBe(200);
+		expect(fillPage.body).toContain("Public fill fixture");
+		expect(fillPage.body).not.toContain("SentinelInspect fixture");
+		expect((await request(f, "/fill/invalid")).status).toBe(404);
+		expect((await request(f, "/assets/fill.js")).body).toContain("export const fill");
+		expect((await request(f, "/assets/admin.js")).status).toBe(404);
 		const gate = cookie(await request(f, `/${gateToken}`));
 		const page = await request(f, "/", "GET", undefined, gate);
 		expect(page.status).toBe(200);

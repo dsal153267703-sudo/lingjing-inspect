@@ -207,7 +207,7 @@ export function llmReportNarrator(llm: StructuredLlm): ReportNarrator {
 			{ maxTokens: 1600 },
 		);
 }
-function renderSafeMarkdown(markdown: string): string {
+export function renderSafeMarkdown(markdown: string): string {
 	const parts: string[] = ['<article class="inspection-report">'];
 	let tableOpen = false;
 	for (const line of markdown.split(/\r?\n/)) {

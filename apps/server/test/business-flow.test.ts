@@ -363,5 +363,22 @@ describe("real HTTP five-stage business workflow", () => {
 		expect(object(report.value).markdown_content).toContain("Private mock model draft");
 		expect(object(report.value).html_content).toContain("<article");
 		expect(f.llm.roles).toContain("reporter");
+		const reportId = identifier(object(report.value).id);
+		const revised = await request(
+			f,
+			`/api/reports/${reportId}`,
+			"PATCH",
+			{
+				title: "Human-reviewed draft",
+				markdown_content: "# Review\n<script>alert('x')</script>",
+			},
+			cookie,
+		);
+		expect(revised.status).toBe(200);
+		expect(object(revised.value).title).toBe("Human-reviewed draft");
+		expect(object(revised.value).html_content).toContain("&lt;script&gt;");
+		expect(object(revised.value).html_content).not.toContain("<script>");
+		const unauthenticated = await request(f, `/api/reports/${reportId}`, "PATCH", { title: "forged" });
+		expect(unauthenticated.status).toBe(401);
 	});
 });
