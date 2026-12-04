@@ -1,0 +1,2 @@
+apps/server/test/fixtures/*.pdf binary
+apps/server/test/fixtures/*.docx binary

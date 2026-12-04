@@ -136,7 +136,7 @@ export function isGateExempt(pathname: string): boolean {
 		pathname === "/ws/agent" ||
 		pathname.startsWith("/api/agents/v1/") ||
 		/^\/fill\/[A-Za-z0-9_-]{16,128}\/?$/.test(pathname) ||
-		/^\/api\/fill\/[A-Za-z0-9_-]{16,128}(?:\/[^/]*)?$/.test(pathname)
+		/^\/api\/fill\/[A-Za-z0-9_-]{16,128}(?:\/(?:evidence(?:\/[0-9a-f-]{36})?|dispute))?$/.test(pathname)
 	);
 }
 

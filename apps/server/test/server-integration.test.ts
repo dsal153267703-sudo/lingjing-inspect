@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { parseServerConfig } from "../src/config.js";
 import { calculateOfflineCode } from "../src/endpoint/exit-auth.js";
+import { readPendingIm } from "../src/im/notify-app.js";
 import { createManagerServer, type ManagerInstance } from "../src/server.js";
 
 const repoRoot = resolve(fileURLToPath(new URL("../../../", import.meta.url)));
@@ -357,7 +358,8 @@ describe("manager HTTP/WSS integration", () => {
 		expect(replay.status).toBe(202);
 		expect(f.manager.store.listAudit(hello.agentId).filter((record) => record.id === event.eventId)).toHaveLength(1);
 		expect(existsSync(join(f.dir, "im-pending.jsonl"))).toBe(true);
-		expect(readFileSync(join(f.dir, "im-pending.jsonl"), "utf8")).toContain("guard_detected_kill");
+		expect(readFileSync(join(f.dir, "im-pending.jsonl"), "utf8")).not.toContain("guard_detected_kill");
+		expect(readPendingIm(f.dir).some((entry) => entry.message.title.includes("guard_detected_kill"))).toBe(true);
 		endpoint.socket.close();
 	});
 });

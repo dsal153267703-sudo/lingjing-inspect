@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { nextCronTime, parseCronExpression, scheduleCron } from "../src/im/cron.js";
-import { pendingImPath, sendAppNotifications, sendImNotification } from "../src/im/notify-app.js";
+import { pendingImPath, readPendingIm, sendAppNotifications, sendImNotification } from "../src/im/notify-app.js";
 import {
 	buildWebhookPayload,
 	dingtalkSignedUrl,
@@ -184,7 +184,8 @@ describe("private dual-channel IM", () => {
 		expect(outcome.queued).toBe(true);
 		expect(outcome.deliveries).toMatchObject([{ ok: false }]);
 		const queue = readFileSync(pendingImPath(dir), "utf8");
-		expect(queue).toContain("异常离线");
+		expect(queue).not.toContain("异常离线");
+		expect(readPendingIm(dir)[0]?.message.title).toBe("异常离线");
 		if (process.platform !== "win32") expect(statSync(pendingImPath(dir)).mode & 0o777).toBe(0o600);
 	});
 
@@ -193,5 +194,6 @@ describe("private dual-channel IM", () => {
 		const outcome = await sendImNotification(dir, { title: "排查", markdown: "等待企业网关" });
 		expect(outcome).toMatchObject({ queued: true, deliveries: [] });
 		expect(readFileSync(pendingImPath(dir), "utf8").trim().split("\n")).toHaveLength(1);
+		expect(readPendingIm(dir)[0]?.message.markdown).toBe("等待企业网关");
 	});
 });

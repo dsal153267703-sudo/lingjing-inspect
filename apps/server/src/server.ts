@@ -29,6 +29,7 @@ import {
 	sessionCookie,
 	verifyLogin,
 } from "./auth.js";
+import { BusinessHttpError, createBusinessApi } from "./business-api.js";
 import { ensureMasterKey, ensureTls, type ServerConfig } from "./config.js";
 import { openDatabase } from "./db.js";
 import { AgentGateway } from "./endpoint/agent-gateway.js";
@@ -42,6 +43,7 @@ import {
 import { AgentExitAuth } from "./endpoint/exit-auth.js";
 import { sendImNotification } from "./im/notify-app.js";
 import { type ImConfig, loadImConfig, saveImConfig } from "./im/notify-webhook.js";
+import type { StructuredLlm } from "./llm/llm-client.js";
 
 type NodeServer = HttpServer | HttpsServer;
 const maxJsonBytes = 1024 * 1024;
@@ -203,6 +205,7 @@ export function createManagerServer(
 		database?: DatabaseSync;
 		masterKey?: Buffer;
 		notify?: (event: AgentAuditEvent) => Promise<void> | void;
+		llm?: StructuredLlm;
 	} = {},
 ): ManagerInstance {
 	const masterKey = options.masterKey ?? ensureMasterKey(config.dataDir);
@@ -262,6 +265,16 @@ export function createManagerServer(
 		exitAuth,
 		downloadsDir: config.downloadsDir,
 		onAlert: alert,
+	});
+	let managerPort = config.port;
+	const business = createBusinessApi({
+		db,
+		dataDir: config.dataDir,
+		gateway,
+		agentStore: store,
+		fillBaseUrl: () =>
+			process.env.SENTINEL_PUBLIC_BASE_URL ?? `${config.tls ? "https" : "http"}://127.0.0.1:${managerPort}`,
+		...(options.llm ? { llm: options.llm } : {}),
 	});
 
 	const handlePublic = async (
@@ -413,6 +426,7 @@ export function createManagerServer(
 			json(response, 200, { ok: true });
 			return true;
 		}
+		if (await business.handleAdmin(request, response, pathname, url, auth?.username ?? "administrator")) return true;
 		return false;
 	};
 
@@ -434,6 +448,7 @@ export function createManagerServer(
 		}
 		if (!isGateExempt(pathname) && !hasGate(config.gateToken, request.headers)) throw new HttpFailure(404, "Not Found");
 		if (await handlePublic(request, response, pathname)) return;
+		if (await business.handlePublic(request, response, pathname)) return;
 		if (pathname.startsWith("/api/fill/") || pathname.startsWith("/fill/")) {
 			if (
 				request.method === "GET" &&
@@ -494,15 +509,17 @@ export function createManagerServer(
 			const status =
 				error instanceof HttpFailure
 					? error.status
-					: error instanceof EndpointAuthenticationError
-						? 401
-						: error instanceof ImmutableAuditConflictError
-							? 409
-							: error instanceof InvalidGuardEventError ||
-									error instanceof InvalidGuardSignatureError ||
-									error instanceof z.ZodError
-								? 400
-								: 500;
+					: error instanceof BusinessHttpError
+						? error.status
+						: error instanceof EndpointAuthenticationError
+							? 401
+							: error instanceof ImmutableAuditConflictError
+								? 409
+								: error instanceof InvalidGuardEventError ||
+										error instanceof InvalidGuardSignatureError ||
+										error instanceof z.ZodError
+									? 400
+									: 500;
 			json(response, status, {
 				error: status === 500 ? "Internal server error" : error instanceof Error ? error.message : "Request rejected",
 			});
@@ -570,12 +587,14 @@ export function createManagerServer(
 		certPin: tls?.certPin ?? null,
 		async listen() {
 			const port = await listen(manager, config.port, config.host);
+			managerPort = port;
 			const gatewayPort = agentPort ? await listen(agentPort, config.gatewayPort ?? 8443, config.host) : null;
 			return { port, gatewayPort };
 		},
 		async close() {
 			if (closed) return;
 			closed = true;
+			business.close();
 			gateway.dispose();
 			for (const client of consoleWs.clients) client.terminate();
 			await close(manager);

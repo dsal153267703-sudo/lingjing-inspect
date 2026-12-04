@@ -1,0 +1,178 @@
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { z } from "zod";
+import { createNotice, extractNotice } from "../src/agents/notice-extractor.js";
+import { parseNoticeDocument } from "../src/agents/notice-parser.js";
+import { openZip, readZip } from "../src/agents/zip-utils.js";
+import { openDatabase } from "../src/db.js";
+import { createInspectionStore } from "../src/inspection-store.js";
+import type { CompletionOptions, StructuredLlm } from "../src/llm/llm-client.js";
+import type { ModelRole } from "../src/llm/model-library.js";
+
+const asset = (name: string): Buffer => readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)));
+const directories: string[] = [];
+afterEach(() => {
+	for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+function dataDir(): string {
+	const path = mkdtempSync(join(resolve("apps/server/test"), ".notice-test-"));
+	directories.push(path);
+	return path;
+}
+
+const extraction = {
+	title: "Tomcat security inspection",
+	riskTypes: ["component vulnerability"],
+	scopeDescription: "Production Java systems",
+	affectedProducts: [{ name: "Apache Tomcat", versionConstraint: "<9.0.85" }],
+	deadlineAt: "2027-03-15T18:00:00+08:00",
+	checklistItems: [
+		{
+			title: "Tomcat version inspection",
+			category: "Middleware/Tomcat",
+			requirement: "Read deployed Tomcat version and AJP exposure",
+			fillGuide: "Attach redacted version output",
+			requiredEvidence: "command_output",
+		},
+	],
+};
+
+class FixtureLlm implements StructuredLlm {
+	readonly calls: Array<{ role: ModelRole; systemPrompt: string; userPrompt: string }> = [];
+	async complete<T>(
+		role: ModelRole,
+		schema: z.ZodType<T>,
+		systemPrompt: string,
+		userPrompt: string,
+		_options?: CompletionOptions,
+	): Promise<T> {
+		this.calls.push({ role, systemPrompt, userPrompt });
+		return schema.parse(extraction);
+	}
+}
+
+describe("bounded notice parsing and extraction", () => {
+	it("reads stored/deflated inert ZIP entries and isolates a corrupt entry", () => {
+		const archive = Buffer.from(
+			"UEsDBBQAAAAAAAAAIQCGphA2BQAAAAUAAAAJAAAAbm90ZXMudHh0aGVsbG9QSwMEFAAAAAgAAAAhADLmHdgJAAAABwAAAAsAAABzdW1tYXJ5LnR4dMtPS8vJzEsFAFBLAQIUABQAAAAAAAAAIQCGphA2BQAAAAUAAAAJAAAAAAAAAAAAAACAAQAAAABub3Rlcy50eHRQSwECFAAUAAAACAAAACEAMuYd2AkAAAAHAAAACwAAAAAAAAAAAAAAgAEsAAAAc3VtbWFyeS50eHRQSwUGAAAAAAIAAgBwAAAAXgAAAAAA",
+			"base64",
+		);
+		expect(readZip(archive).entries.map(({ name, data }) => [name, data.toString("utf8")])).toEqual([
+			["notes.txt", "hello"],
+			["summary.txt", "offline"],
+		]);
+		const damaged = Buffer.from(archive);
+		damaged[0] = 0;
+		const result = readZip(damaged);
+		expect(result.entries.map((entry) => entry.name)).toEqual(["summary.txt"]);
+		expect(result.skipped.map((entry) => entry.name)).toEqual(["notes.txt"]);
+	});
+
+	it("uses mammoth semantic text while preserving DOCX heading and table order", async () => {
+		const buffer = asset("step4-notice.docx");
+		const parsed = await parseNoticeDocument({ filename: "notice.docx", data: buffer });
+		expect(parsed.text).toContain("Apache Tomcat 9.0.80");
+		expect(parsed.markdown).toContain("# Tomcat inspection notice");
+		expect(parsed.markdown).toContain("| System | Version |");
+		expect(parsed.markdown.indexOf("# Tomcat")).toBeLessThan(parsed.markdown.indexOf("| System"));
+		expect(parsed.tables).toEqual([
+			[
+				["System", "Version"],
+				["Payments & Gateway", "9.0.80"],
+			],
+		]);
+		const zip = openZip(buffer);
+		expect([...zip.entries].some((entry) => entry.name === "word/document.xml")).toBe(true);
+		expect(zip.skipped).toEqual([]);
+	});
+
+	it("extracts a real PDF in pure JS and falls back only when requested", async () => {
+		const parsed = await parseNoticeDocument({ filename: "notice.pdf", data: asset("step4-notice.pdf") });
+		expect(parsed.format).toBe("pdf");
+		expect(parsed.text).toContain("Apache Tomcat 9.0.80");
+		const fallback = vi.fn(async () => "Internal inspection recovered with pdftotext");
+		const recovered = await parseNoticeDocument(
+			{ filename: "scan.pdf", data: Buffer.from("%PDF-bad") },
+			{ pdfTextFallback: fallback },
+		);
+		expect(recovered.text).toContain("pdftotext");
+		expect(fallback).toHaveBeenCalledOnce();
+	});
+
+	it("recommends local rules and preserves SHA-256 dedup without calling the model twice", async () => {
+		const db = openDatabase(":memory:");
+		try {
+			const now = Date.now();
+			createInspectionStore(db).rules.create({
+				id: "tomcat-version",
+				category: "Middleware/Tomcat",
+				title: "Tomcat version inspection",
+				description: "Read deployed Tomcat version",
+				probe_key: "service_version",
+				tags: '["tomcat"]',
+				created_at: now,
+				updated_at: now,
+			});
+			const model = new FixtureLlm();
+			const buffer = asset("step4-notice.docx");
+			const dir = dataDir();
+			const first = await createNotice(db, dir, model, { filename: "notice.docx", data: buffer });
+			const second = await createNotice(db, dir, model, { filename: "notice.docx", data: buffer });
+			expect(second.record.id).toBe(first.record.id);
+			expect(second.extracted).toEqual(first.extracted);
+			expect(first.extracted.checklistItems[0]).toMatchObject({
+				mappedRuleId: "tomcat-version",
+				suggestedProbeKey: "service_version",
+			});
+			expect(model.calls).toHaveLength(1);
+			expect(model.calls[0]).toMatchObject({ role: "extractor" });
+			expect(model.calls[0]?.systemPrompt).toContain("untrusted data");
+			expect(model.calls[0]?.userPrompt).toContain("Tomcat inspection notice");
+			expect(statSync(first.record.storage_path).size).toBe(buffer.length);
+			expect(createInspectionStore(db).notices.list()).toHaveLength(1);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("rejects oversized, malformed and non-UTF-8 uploads before model use", async () => {
+		await expect(parseNoticeDocument({ filename: "notice.docx", data: Buffer.from("bad zip") })).rejects.toThrow();
+		await expect(
+			parseNoticeDocument({ filename: "notice.pdf", data: Buffer.alloc(16 * 1024 * 1024 + 1) }),
+		).rejects.toThrow("16 MiB");
+		await expect(parseNoticeDocument({ filename: "notice.txt", data: Buffer.from([0xff, 0xfe]) })).rejects.toThrow(
+			"UTF-8",
+		);
+		expect(() => openZip(Buffer.from("bad zip"))).toThrow();
+		const db = openDatabase(":memory:");
+		try {
+			await expect(
+				extractNotice(
+					{ format: "txt", text: "x", markdown: "x", tables: [], warnings: [] },
+					{
+						db,
+						llm: { complete: async (_role, schema) => schema.parse({ ...extraction, deadlineAt: "2027-03-15" }) },
+					},
+				),
+			).rejects.toThrow();
+		} finally {
+			db.close();
+		}
+	});
+
+	it("never forwards an AI-invented probe key outside the Go read-only whitelist", async () => {
+		const db = openDatabase(":memory:");
+		try {
+			const item = { ...extraction.checklistItems[0], suggestedProbeKey: "write_config" };
+			const result = await extractNotice(
+				{ format: "txt", text: "inspect", markdown: "inspect", tables: [], warnings: [] },
+				{ db, llm: { complete: async (_role, schema) => schema.parse({ ...extraction, checklistItems: [item] }) } },
+			);
+			expect(result.checklistItems[0]).not.toHaveProperty("suggestedProbeKey");
+		} finally {
+			db.close();
+		}
+	});
+});

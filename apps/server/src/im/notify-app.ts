@@ -1,7 +1,8 @@
 /** One-to-one enterprise application cards and fail-open pending delivery ledger. */
-import { randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync } from "node:fs";
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { ensureMasterKey } from "../config.js";
 import {
 	type AppTarget,
 	type ImConfig,
@@ -194,10 +195,71 @@ export function pendingImPath(dataDir: string): string {
 function enqueue(dataDir: string, message: ImMessage, pendingTargetIds: string[], recipient?: ImRecipient): string {
 	mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 	const path = pendingImPath(dataDir);
-	const record = { id: randomUUID(), at: Date.now(), message, pendingTargetIds, recipient: recipient ?? null };
+	const id = randomUUID();
+	const at = Date.now();
+	const nonce = randomBytes(12);
+	const key = ensureMasterKey(dataDir);
+	const cipher = createCipheriv("aes-256-gcm", key, nonce);
+	cipher.setAAD(Buffer.from(`IM_QUEUE|${id}|${at}`));
+	const plaintext = Buffer.from(JSON.stringify({ message, recipient: recipient ?? null }), "utf8");
+	const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+	const record = {
+		id,
+		at,
+		pendingTargetIds,
+		payloadEnc: `v1:${nonce.toString("base64url")}:${encrypted.toString("base64url")}:${cipher.getAuthTag().toString("base64url")}`,
+	};
+	key.fill(0);
 	appendFileSync(path, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
 	chmodSync(path, 0o600);
 	return path;
+}
+
+/** Authorized operators can inspect/retry a local pending item without plaintext bearer URLs at rest. */
+export function readPendingIm(
+	dataDir: string,
+): Array<{ id: string; at: number; pendingTargetIds: string[]; message: ImMessage; recipient: ImRecipient | null }> {
+	const path = pendingImPath(dataDir);
+	if (!existsSync(path)) return [];
+	const key = ensureMasterKey(dataDir);
+	try {
+		return readFileSync(path, "utf8")
+			.split(/\r?\n/)
+			.filter(Boolean)
+			.map((line) => {
+				const record = JSON.parse(line) as { id: string; at: number; pendingTargetIds: string[]; payloadEnc: string };
+				if (
+					!/^[0-9a-f-]{36}$/.test(record.id) ||
+					!Number.isSafeInteger(record.at) ||
+					!Array.isArray(record.pendingTargetIds)
+				)
+					throw new Error("Invalid pending IM record");
+				const [version, ivText, encryptedText, tagText, extra] = record.payloadEnc.split(":");
+				if (version !== "v1" || !ivText || !encryptedText || !tagText || extra !== undefined)
+					throw new Error("Invalid pending IM ciphertext");
+				const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(ivText, "base64url"));
+				decipher.setAAD(Buffer.from(`IM_QUEUE|${record.id}|${record.at}`));
+				decipher.setAuthTag(Buffer.from(tagText, "base64url"));
+				const payload = JSON.parse(
+					Buffer.concat([decipher.update(Buffer.from(encryptedText, "base64url")), decipher.final()]).toString("utf8"),
+				) as { message: ImMessage; recipient: ImRecipient | null };
+				if (
+					!payload.message ||
+					typeof payload.message.title !== "string" ||
+					typeof payload.message.markdown !== "string"
+				)
+					throw new Error("Invalid pending IM payload");
+				return {
+					id: record.id,
+					at: record.at,
+					pendingTargetIds: record.pendingTargetIds,
+					message: payload.message,
+					recipient: payload.recipient,
+				};
+			});
+	} finally {
+		key.fill(0);
+	}
 }
 
 /** Network failures never abort the business flow; an owner-only JSONL queue is kept for export/retry. */
