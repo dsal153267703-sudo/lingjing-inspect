@@ -38,7 +38,7 @@ var (
 	signaturePattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
-// ExitPermit has exactly the JSON fields in packages/web/src/agent-protocol.ts.
+// ExitPermit has exactly the JSON fields in apps/server/src/endpoint/agent-protocol.ts.
 type ExitPermit struct {
 	AgentID   string `json:"agentId"`
 	AuthID    string `json:"authId"`
@@ -47,7 +47,7 @@ type ExitPermit struct {
 	Signature string `json:"signature"`
 }
 
-func permitMAC(secret []byte, p ExitPermit) []byte {
+func signPermitHmac(secret []byte, p ExitPermit) []byte {
 	h := hmac.New(sha256.New, secret)
 	fmt.Fprintf(h, "EXIT_PERMIT|%s|%s|%d|%s", p.AgentID, p.AuthID, p.ExpiresAt, p.Nonce)
 	return h.Sum(nil)
@@ -64,7 +64,7 @@ func IssuePermit(secret []byte, agentID, authID string, expiry time.Time) (ExitP
 		return ExitPermit{}, err
 	}
 	p := ExitPermit{AgentID: agentID, AuthID: authID, ExpiresAt: expiry.UnixMilli(), Nonce: hex.EncodeToString(nonce[:])}
-	p.Signature = hex.EncodeToString(permitMAC(secret, p))
+	p.Signature = hex.EncodeToString(signPermitHmac(secret, p))
 	return p, nil
 }
 
@@ -76,7 +76,7 @@ func VerifyPermit(secret []byte, p ExitPermit, agentID string, now time.Time) er
 		return errors.New("invalid permit")
 	}
 	provided, _ := hex.DecodeString(p.Signature)
-	if !hmac.Equal(provided, permitMAC(secret, p)) {
+	if !hmac.Equal(provided, signPermitHmac(secret, p)) {
 		return errors.New("invalid permit signature")
 	}
 	if now.UnixMilli() > p.ExpiresAt {

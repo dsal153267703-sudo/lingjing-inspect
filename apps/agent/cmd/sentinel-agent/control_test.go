@@ -26,7 +26,7 @@ func frameForPermit(p exitauth.ExitPermit) protocol.ExitApproved {
 	return protocol.ExitApproved{T: "exit_approved", ReqID: "req-1", ExitPermit: protocol.ExitPermit{AgentID: p.AgentID, AuthID: p.AuthID, ExpiresAt: p.ExpiresAt, Nonce: p.Nonce, Signature: p.Signature}}
 }
 
-func TestOnlinePermitMustMatchPendingAndCurrentGrant(t *testing.T) {
+func TestOnlinePermitShouldMatchPendingAndCurrentGrant(t *testing.T) {
 	secret := bytes.Repeat([]byte{0x67}, 32)
 	for _, tc := range []struct {
 		name, pending, current, permit string
