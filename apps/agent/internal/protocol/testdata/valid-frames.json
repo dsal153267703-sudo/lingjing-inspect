@@ -1,0 +1,71 @@
+{
+	"up": [
+		{
+			"t": "hello",
+			"agentId": "agent-a",
+			"hostname": "host-a",
+			"osType": "linux",
+			"osDistro": "KylinOS V10",
+			"osArch": "amd64",
+			"ipAddrs": ["127.0.0.1"],
+			"agentVersion": "1.0.0",
+			"guardEnabled": true,
+			"bootId": "boot-1",
+			"pendingAudits": [
+				{
+					"eventId": "evt-1",
+					"eventType": "guard_detected_kill",
+					"occurredAt": 1700000000000,
+					"detail": { "signal": "SIGKILL", "exitCode": 9 },
+					"signature": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				}
+			]
+		},
+		{ "t": "hb", "guardAlive": true, "cpuPct": 2.5, "memMb": 128, "ts": 1700000000000 },
+		{ "t": "sbom_report", "reqId": "req-1", "totalBytes": 1024 },
+		{ "t": "data", "reqId": "req-1", "seq": 0, "b64": "YQ==", "done": true },
+		{ "t": "result", "reqId": "req-1", "ok": true },
+		{ "t": "exit_verify", "reqId": "req-2", "authId": "auth-1", "code": "01234567", "mode": "online" },
+		{ "t": "exit_verify", "reqId": "req-3", "code": "01234567", "mode": "offline_challenge", "challenge": "ABC123" },
+		{
+			"t": "abnormal_exit_attempt",
+			"eventId": "evt-2",
+			"signalOrAction": "SIGTERM",
+			"actorUser": "root",
+			"occurredAt": 1700000000000,
+			"detail": {}
+		},
+		{
+			"t": "guard_alert",
+			"eventId": "evt-3",
+			"signalOrAction": "SIGKILL",
+			"actorUser": "root",
+			"occurredAt": 1700000000000,
+			"detail": { "exitCode": 137 }
+		}
+	],
+	"down": [
+		{ "t": "welcome", "agentId": "agent-a", "serverTime": 1700000000000, "offlineExitEnabled": true },
+		{ "t": "sbom_collect", "reqId": "req-4", "scopes": ["os_pkg", "ports_procs"] },
+		{
+			"t": "readonly_probe",
+			"reqId": "req-5",
+			"probeKey": "service_version",
+			"params": { "service": "sshd" },
+			"timeoutMs": 5000
+		},
+		{ "t": "exit_grant_notice", "authId": "auth-1", "expiresAt": 1700000300000 },
+		{
+			"t": "exit_approved",
+			"reqId": "req-6",
+			"exitPermit": {
+				"agentId": "agent-a",
+				"authId": "auth-1",
+				"expiresAt": 1700000300000,
+				"nonce": "nonce-1",
+				"signature": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			}
+		},
+		{ "t": "exit_denied", "reqId": "req-7", "reason": "locked", "lockedUntil": 1700000300000 }
+	]
+}

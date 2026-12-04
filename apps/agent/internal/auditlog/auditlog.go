@@ -1,0 +1,462 @@
+// Package auditlog preserves device-originated audit events in an authenticated,
+// append-only chain. No input from a WebSocket frame is executed or interpreted
+// as a filesystem path. The caller owns the device-secret lifecycle.
+package auditlog
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	maxWALBytes        = 256 << 20
+	maxHelloAuditBytes = 7 << 20
+	maxLineBytes       = 64 << 10
+	maxDetailKeys      = 32
+)
+
+var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$`)
+
+var eventKinds = map[string]bool{
+	"abnormal_exit_attempt": true,
+	"guard_detected_kill":   true,
+	"abnormal_offline":      true,
+	"exit_code_wrong":       true,
+	"exit_authorized":       true,
+	"offline_exit_reported": true,
+	"host_shutdown":         true,
+	"tamper_detected":       true,
+}
+
+// Event has exactly the fields accepted by the manager's hello.pendingAudits[]
+// decoder. Signature authenticates the ledger sequence, predecessor and agent.
+type Event struct {
+	EventID    string         `json:"eventId"`
+	EventType  string         `json:"eventType"`
+	OccurredAt int64          `json:"occurredAt"`
+	Detail     map[string]any `json:"detail"`
+	Signature  string         `json:"signature"`
+	// Append-only return metadata for a live alert. Neither field belongs in
+	// the WAL event or the hello.pendingAudits[] protocol projection.
+	Sequence uint64 `json:"-"`
+	Previous string `json:"-"`
+}
+
+type signedFields struct {
+	Sequence   uint64         `json:"seq"`
+	Previous   string         `json:"prev"`
+	AgentID    string         `json:"agentId"`
+	EventID    string         `json:"eventId"`
+	EventType  string         `json:"eventType"`
+	OccurredAt int64          `json:"occurredAt"`
+	Detail     map[string]any `json:"detail"`
+}
+
+type record struct {
+	Sequence uint64 `json:"seq"`
+	Previous string `json:"prev"`
+	AgentID  string `json:"agentId"`
+	Event    Event  `json:"event"`
+}
+
+// A separate authenticated tip detects deleting complete valid WAL lines.
+// A manager-side anchor is still required to defeat rollback of both files.
+type checkpoint struct {
+	Sequence  uint64 `json:"seq"`
+	Signature string `json:"signature"`
+	MAC       string `json:"mac"`
+}
+
+// Log serializes reads and appends across both processes using an OS file lock.
+// A corrupt or truncated record is never silently skipped or overwritten.
+type Log struct {
+	path    string
+	agentID string
+	key     []byte
+	mu      sync.Mutex
+	closed  bool
+}
+
+func Open(path, agentID string, key []byte) (*Log, error) {
+	if !validID.MatchString(agentID) || len(key) != 32 || path == "" {
+		return nil, errors.New("invalid audit log identity or key")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("audit directory: %w", err)
+	}
+	if err := protectPrivate(dir, true); err != nil {
+		return nil, fmt.Errorf("audit directory permissions: %w", err)
+	}
+	log := &Log{path: path, agentID: agentID, key: append([]byte(nil), key...)}
+	if err := log.withLock(func() error { _, _, err := log.scan(); return err }); err != nil {
+		log.Close()
+		return nil, err
+	}
+	return log, nil
+}
+
+func (l *Log) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed {
+		clear(l.key)
+		l.closed = true
+	}
+	return nil
+}
+
+func (l *Log) withLock(work func() error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return errors.New("audit log closed")
+	}
+	if err := rejectSymlink(l.path + ".lock"); err != nil {
+		return err
+	}
+	if err := rejectSymlink(l.path); err != nil {
+		return err
+	}
+	if err := rejectSymlink(l.path + ".head"); err != nil {
+		return err
+	}
+	// The lock file remains on disk: unlinking it would split concurrent writers
+	// between two different inodes. The data file itself may be absent at first.
+	f, err := os.OpenFile(l.path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("audit lock: %w", err)
+	}
+	defer f.Close()
+	if err := protectPrivate(l.path+".lock", false); err != nil {
+		return err
+	}
+	if err = lock(f); err != nil {
+		return fmt.Errorf("audit lock: %w", err)
+	}
+	defer unlock(f)
+	if _, err := os.Lstat(l.path + ".head"); err == nil {
+		if err = protectPrivate(l.path+".head", false); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return work()
+}
+
+func rejectSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("audit path %q is not a regular file", path)
+	}
+	return nil
+}
+
+func (l *Log) mac(f signedFields) (string, error) {
+	canonical, err := json.Marshal(f)
+	if err != nil {
+		return "", err
+	}
+	h := hmac.New(sha256.New, l.key)
+	h.Write([]byte("SENTINEL-AUDIT-v1\n"))
+	h.Write(canonical)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (l *Log) headMAC(sequence uint64, signature string) string {
+	h := hmac.New(sha256.New, l.key)
+	fmt.Fprintf(h, "SENTINEL-AUDIT-HEAD-v1|%s|%d|%s", l.agentID, sequence, signature)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (l *Log) verifyHead(records []record) error {
+	data, err := os.ReadFile(l.path + ".head")
+	if errors.Is(err, os.ErrNotExist) {
+		if len(records) == 0 {
+			return nil
+		}
+		return errors.New("audit checkpoint missing")
+	}
+	if err != nil {
+		return err
+	}
+	if len(data) > 1024 {
+		return errors.New("audit checkpoint oversized")
+	}
+	var c checkpoint
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(&c); err != nil {
+		return fmt.Errorf("audit checkpoint: %w", err)
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		return errors.New("audit checkpoint has trailing data")
+	}
+	last := ""
+	if len(records) > 0 {
+		last = records[len(records)-1].Event.Signature
+	}
+	if c.Sequence != uint64(len(records)) || c.Signature != last {
+		return errors.New("audit WAL does not match checkpoint")
+	}
+	provided, err := hex.DecodeString(c.MAC)
+	expected, _ := hex.DecodeString(l.headMAC(c.Sequence, c.Signature))
+	if err != nil || !hmac.Equal(provided, expected) {
+		return errors.New("audit checkpoint signature mismatch")
+	}
+	return nil
+}
+
+func (l *Log) writeHead(sequence uint64, signature string) error {
+	encoded, err := json.Marshal(checkpoint{Sequence: sequence, Signature: signature, MAC: l.headMAC(sequence, signature)})
+	if err != nil {
+		return err
+	}
+	tmp := l.path + ".head." + uuid.NewString()
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	if _, err = f.Write(encoded); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, l.path+".head"); err != nil {
+		return err
+	}
+	return protectPrivate(l.path+".head", false)
+}
+
+func detailOK(detail map[string]any) bool {
+	if detail == nil || len(detail) > maxDetailKeys {
+		return false
+	}
+	for k, v := range detail {
+		if !validID.MatchString(k) {
+			return false
+		}
+		lower := strings.ToLower(k)
+		if strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") || lower == "code" || lower == "codehash" || lower == "code_hash" {
+			return false
+		}
+		switch x := v.(type) {
+		case nil, bool:
+		case string:
+			if len(x) > 2048 {
+				return false
+			}
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		case json.Number:
+			if _, err := x.Int64(); err != nil {
+				return false
+			}
+		case float32, float64:
+			return false // Avoid representation drift when JSON is decoded and re-signed.
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (l *Log) scan() ([]record, int64, error) {
+	f, err := os.OpenFile(l.path, os.O_RDONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open audit WAL: %w", err)
+	}
+	defer f.Close()
+	if err = protectPrivate(l.path, false); err != nil {
+		return nil, 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if info.Size() > maxWALBytes {
+		return nil, 0, errors.New("audit WAL exceeds limit")
+	}
+	reader := bufio.NewReaderSize(f, maxLineBytes)
+	var records []record
+	var previous string
+	var bytesRead int64
+	for {
+		line, readErr := reader.ReadSlice('\n')
+		if len(line) == 0 && readErr == io.EOF {
+			break
+		}
+		bytesRead += int64(len(line))
+		if len(line) > maxLineBytes || len(line) == 0 || line[len(line)-1] != '\n' {
+			return nil, 0, fmt.Errorf("audit WAL record %d is truncated or exceeds limit", len(records)+1)
+		}
+		if readErr != nil && readErr != io.EOF {
+			return nil, 0, readErr
+		}
+		var rec record
+		dec := json.NewDecoder(bytes.NewReader(line[:len(line)-1]))
+		dec.DisallowUnknownFields()
+		dec.UseNumber()
+		if err = dec.Decode(&rec); err != nil {
+			return nil, 0, fmt.Errorf("audit WAL record %d: %w", len(records)+1, err)
+		}
+		var extra any
+		if dec.Decode(&extra) != io.EOF {
+			return nil, 0, fmt.Errorf("audit WAL record %d has trailing data", len(records)+1)
+		}
+		if rec.Sequence != uint64(len(records)+1) || rec.Previous != previous || rec.AgentID != l.agentID ||
+			!validID.MatchString(rec.Event.EventID) || !eventKinds[rec.Event.EventType] || rec.Event.OccurredAt < 0 || !detailOK(rec.Event.Detail) || len(rec.Event.Signature) != 64 || strings.ToLower(rec.Event.Signature) != rec.Event.Signature {
+			return nil, 0, fmt.Errorf("audit WAL record %d violates chain or schema", len(records)+1)
+		}
+		signed := signedFields{rec.Sequence, rec.Previous, rec.AgentID, rec.Event.EventID, rec.Event.EventType, rec.Event.OccurredAt, rec.Event.Detail}
+		expected, err := l.mac(signed)
+		if err != nil {
+			return nil, 0, err
+		}
+		got, err := hex.DecodeString(rec.Event.Signature)
+		want, _ := hex.DecodeString(expected)
+		if err != nil || !hmac.Equal(got, want) {
+			return nil, 0, fmt.Errorf("audit WAL record %d signature mismatch", len(records)+1)
+		}
+		previous = rec.Event.Signature
+		records = append(records, rec)
+	}
+	if err := l.verifyHead(records); err != nil {
+		return nil, 0, err
+	}
+	return records, bytesRead, nil
+}
+
+func (l *Log) Append(eventType string, detail map[string]any, occurredAt time.Time) (Event, error) {
+	if !eventKinds[eventType] || !detailOK(detail) || occurredAt.UnixMilli() < 0 {
+		return Event{}, errors.New("invalid audit event")
+	}
+	// Make an immutable value before lock handoff; callers may reuse their map.
+	copyDetail := make(map[string]any, len(detail))
+	for k, v := range detail {
+		copyDetail[k] = v
+	}
+	var out Event
+	err := l.withLock(func() error {
+		records, size, err := l.scan()
+		if err != nil {
+			return err
+		}
+		prev := ""
+		if len(records) > 0 {
+			prev = records[len(records)-1].Event.Signature
+		}
+		seq := uint64(len(records) + 1)
+		out = Event{EventID: uuid.NewString(), EventType: eventType, OccurredAt: occurredAt.UnixMilli(), Detail: copyDetail, Sequence: seq, Previous: prev}
+		out.Signature, err = l.mac(signedFields{seq, prev, l.agentID, out.EventID, out.EventType, out.OccurredAt, out.Detail})
+		if err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(record{seq, prev, l.agentID, out})
+		if err != nil {
+			return err
+		}
+		if len(encoded)+1 > maxLineBytes || size+int64(len(encoded)+1) > maxWALBytes {
+			return errors.New("audit WAL capacity exceeded")
+		}
+		f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err = protectPrivate(l.path, false); err != nil {
+			return err
+		}
+		if _, err = f.Write(append(encoded, '\n')); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		return l.writeHead(seq, out.Signature)
+	})
+	if err != nil {
+		return Event{}, err
+	}
+	return out, nil
+}
+
+// Pending never drops events. Reconnection callers must not silently send a
+// truncated queue: the manager needs an explicit acknowledgement protocol.
+func (l *Log) Pending(limit int) ([]Event, error) {
+	if limit < 1 || limit > 1024 {
+		return nil, errors.New("invalid pending audit limit")
+	}
+	var events []Event
+	err := l.withLock(func() error {
+		records, _, err := l.scan()
+		if err != nil {
+			return err
+		}
+		if len(records) > limit {
+			return fmt.Errorf("pending audit count %d exceeds frame limit %d", len(records), limit)
+		}
+		bytesUsed := 0
+		events = make([]Event, 0, len(records))
+		for _, r := range records {
+			encoded, err := json.Marshal(r.Event)
+			if err != nil {
+				return err
+			}
+			bytesUsed += len(encoded) + 1
+			if bytesUsed > maxHelloAuditBytes {
+				return errors.New("pending audits exceed hello frame budget")
+			}
+			events = append(events, r.Event)
+		}
+		return nil
+	})
+	return events, err
+}
+
+// Events returns the whole verified local history for replay-state recovery.
+// Unlike Pending, it is not constrained by the hello frame's 1024-event limit.
+func (l *Log) Events() ([]Event, error) {
+	var events []Event
+	err := l.withLock(func() error {
+		records, _, err := l.scan()
+		if err != nil {
+			return err
+		}
+		events = make([]Event, 0, len(records))
+		for _, r := range records {
+			events = append(events, r.Event)
+		}
+		return nil
+	})
+	return events, err
+}
