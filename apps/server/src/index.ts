@@ -53,13 +53,13 @@ async function main(): Promise<void> {
 	const manager = createManagerServer(config);
 	const ports = await manager.listen();
 	const protocol = config.tls ? "https" : "http";
-	console.log(`SentinelInspect manager: ${protocol}://localhost:${ports.port}`);
+	console.log(`LingJing Inspect (灵镜智查) manager: ${protocol}://localhost:${ports.port}`);
 	if (ports.gatewayPort) console.log(`Agent WSS gateway: wss://localhost:${ports.gatewayPort}/ws/agent`);
 	if (manager.certPin) console.log(`certPin SHA-256: ${manager.certPin}`);
 	if (config.gateToken) console.log(`Console entry: ${protocol}://localhost:${ports.port}/${config.gateToken}`);
 	if (!readStoredAuth(config.dataDir))
 		console.log("Administrator not initialized: create account via POST /api/auth/setup after passing the gate.");
-	if (!config.tls) console.warn("TLS disabled: use only on a trusted local development loopback.");
+	if (!config.tls) console.warn("TLS disabled: bound to a local development loopback only; Agent requires WSS.");
 	const shutdown = (): void => {
 		void manager
 			.close()

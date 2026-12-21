@@ -71,10 +71,16 @@ for target in windows/amd64 linux/amd64 linux/arm64; do
   binaries=()
   for binary in sentinel-agent sentinel-guard sentinel-tray sentinel-ctl; do
     suffix=""
-    [[ "$os" == windows ]] && suffix=".exe"
+    ldflags="-buildid="
+    if [[ "$os" == windows ]]; then
+      suffix=".exe"
+      if [[ "$binary" == sentinel-tray ]]; then
+        ldflags="-H=windowsgui -buildid="
+      fi
+    fi
     artifact="$binary$suffix"
     ( cd "$module"
-      GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build "$modflag" -buildvcs=false -trimpath -ldflags=-buildid= \
+      GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build "$modflag" -buildvcs=false -trimpath -ldflags="$ldflags" \
         -o "$(native_path "$target_dir/$artifact")" "./cmd/$binary"
     )
     binaries+=("$artifact")

@@ -26,6 +26,12 @@ type Request struct {
 type Response struct {
 	OK                bool   `json:"ok"`
 	AgentID           string `json:"agentId,omitempty"`
+	Hostname          string `json:"hostname,omitempty"`
+	Version           string `json:"version,omitempty"`
+	Connected         bool   `json:"connected,omitempty"`
+	GuardAlive        bool   `json:"guardAlive,omitempty"`
+	ProtectionState   string `json:"protectionState,omitempty"`
+	GrantActive       bool   `json:"grantActive,omitempty"`
 	Challenge         string `json:"challenge,omitempty"`
 	AttemptsRemaining int    `json:"attemptsRemaining,omitempty"`
 	AttemptsKnown     bool   `json:"attemptsKnown,omitempty"`
@@ -34,11 +40,26 @@ type Response struct {
 
 const maxMessage = 4096
 
+const onlineExitExchangeTimeout = 35 * time.Second
+
+func exchangeTimeout(request Request) time.Duration {
+	if request.Action == "exit" && request.Mode == "online" {
+		// The agent may wait up to 30 seconds for the manager's signed ExitPermit.
+		// Do not close the local pipe first and misreport a valid approval as a timeout.
+		return onlineExitExchangeTimeout
+	}
+	return 15 * time.Second
+}
+
 var codePattern = regexp.MustCompile(`^[0-9]{8}$`)
 var challengePattern = regexp.MustCompile(`^[A-Z0-9]{6}$`)
 
 func (r Request) Validate() error {
 	switch r.Action {
+	case "status":
+		if r.Mode != "" || r.Code != "" || r.Challenge != "" {
+			return errors.New("invalid status request")
+		}
 	case "challenge":
 		if r.Mode != "offline_challenge" || r.Code != "" || r.Challenge != "" {
 			return errors.New("invalid offline challenge request")
@@ -100,18 +121,28 @@ func WriteResponse(conn net.Conn, response Response) error {
 // Exchange sends one bounded request. The platform dialer only accepts a local
 // UDS or named-pipe address; remote network destinations are not supported.
 func Exchange(ctx context.Context, address string, request Request) (Response, error) {
+	return exchangeWithDial(ctx, address, request, Dial)
+}
+
+func exchangeWithDial(
+	ctx context.Context,
+	address string,
+	request Request,
+	dial func(context.Context, string) (net.Conn, error),
+) (Response, error) {
 	if err := request.Validate(); err != nil {
 		return Response{}, err
 	}
-	conn, err := Dial(ctx, address)
+	conn, err := dial(ctx, address)
 	if err != nil {
 		return Response{}, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	timer := time.AfterFunc(15*time.Second, func() { _ = conn.Close() })
+	timeout := exchangeTimeout(request)
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	timer := time.AfterFunc(timeout, func() { _ = conn.Close() })
 	defer timer.Stop()
 	if err := json.NewEncoder(conn).Encode(request); err != nil {
 		return Response{}, err

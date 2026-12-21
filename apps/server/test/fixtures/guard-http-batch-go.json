@@ -1,0 +1,25 @@
+{
+	"agentId": "agent-a",
+	"events": [
+		{
+			"eventId": "7626cf7b-5f1e-4de3-b1ad-ba4022e70213",
+			"eventType": "host_shutdown",
+			"occurredAt": 1797348638150,
+			"detail": { "source": "agent" },
+			"signature": "0928774e584dfb9c0df3f94283da08053f903d9a700af6bff53ada7a449423fd",
+			"agentId": "agent-a",
+			"walSequence": 1,
+			"walPrevious": ""
+		},
+		{
+			"eventId": "49d7e873-2ba6-487f-b132-3b08d6f87ed6",
+			"eventType": "host_shutdown",
+			"occurredAt": 1797348638164,
+			"detail": { "signalOrAction": "child exit while systemd stopping", "source": "guard" },
+			"signature": "c2f95b4ef70dd5e92532dafee66fa019a92e7136f3a8f8971abe593f73c65616",
+			"agentId": "agent-a",
+			"walSequence": 2,
+			"walPrevious": "0928774e584dfb9c0df3f94283da08053f903d9a700af6bff53ada7a449423fd"
+		}
+	]
+}

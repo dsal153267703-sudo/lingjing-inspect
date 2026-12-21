@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 )
 
@@ -21,6 +23,7 @@ type Config struct {
 	AgentID      string `json:"agentId"`
 	Token        string `json:"token"`
 	CertPin      string `json:"certPin"`
+	CAPath       string `json:"caPath,omitempty"`
 	DeviceSecret string `json:"deviceSecret"` // standard Base64, exactly 32 bytes
 	BootID       string `json:"bootId"`
 	Version      string `json:"version"`
@@ -45,6 +48,9 @@ func (c Config) Validate() error {
 	if err != nil || len(secret) != 32 || base64.StdEncoding.EncodeToString(secret) != c.DeviceSecret {
 		return errors.New("invalid device secret")
 	}
+	if c.CAPath != "" && !filepath.IsAbs(c.CAPath) {
+		return errors.New("caPath must be an absolute path")
+	}
 	return nil
 }
 func (c Config) Secret() ([]byte, error) {
@@ -52,6 +58,37 @@ func (c Config) Secret() ([]byte, error) {
 		return nil, err
 	}
 	return base64.StdEncoding.DecodeString(c.DeviceSecret)
+}
+
+// RootCAs loads an optional pinned private CA bundle configured in the sealed
+// enrollment config so intranet deployments do not have to pollute the global
+// OS root store. Returning nil falls back to the OS trust store.
+func (c Config) RootCAs() (*x509.CertPool, error) {
+	if c.CAPath == "" {
+		return nil, nil
+	}
+	if !filepath.IsAbs(c.CAPath) {
+		return nil, errors.New("caPath must be an absolute path")
+	}
+	info, err := os.Lstat(c.CAPath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("caPath must be a regular file")
+	}
+	if info.Size() == 0 || info.Size() > 256<<10 {
+		return nil, errors.New("caPath file size out of bounds")
+	}
+	pemBytes, err := os.ReadFile(c.CAPath)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, errors.New("caPath contains no valid PEM certificates")
+	}
+	return pool, nil
 }
 
 type sealed struct {
@@ -144,6 +181,17 @@ func CreateEncrypted(path, keyPath string, c Config) error {
 
 // LoadEncrypted fails closed if either file is missing, changed or corrupted.
 func LoadEncrypted(path, keyPath string) (Config, error) {
+	return loadEncrypted(path, keyPath, checkPrivateFile)
+}
+
+// LoadEncryptedForGuard accepts only config/key files owned by the exact
+// dedicated Agent identity. It does not loosen LoadEncrypted's ordinary
+// owner check for a privileged caller.
+func LoadEncryptedForGuard(path, keyPath string, agentUID uint32) (Config, error) {
+	return loadEncrypted(path, keyPath, func(p string) error { return checkGuardReadableConfig(p, agentUID) })
+}
+
+func loadEncrypted(path, keyPath string, checkPermissions func(string) error) (Config, error) {
 	var c Config
 	if path == keyPath {
 		return c, errors.New("configuration and key paths must differ")
@@ -154,10 +202,10 @@ func LoadEncrypted(path, keyPath string) (Config, error) {
 	if err := checkRegular(path); err != nil {
 		return c, err
 	}
-	if err := securePrivateFile(keyPath); err != nil {
+	if err := checkPermissions(keyPath); err != nil {
 		return c, err
 	}
-	if err := securePrivateFile(path); err != nil {
+	if err := checkPermissions(path); err != nil {
 		return c, err
 	}
 	key, err := os.ReadFile(keyPath)

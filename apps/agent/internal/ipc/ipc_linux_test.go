@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+func exchangeForTest(ctx context.Context, address string, request Request) (Response, error) {
+	return Exchange(ctx, address, request)
+}
+
 func TestUnixSocketOwnerAndMode(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ui.sock")
 	listener, err := Listen(path, uint32(os.Geteuid()))
@@ -26,6 +30,36 @@ func TestUnixSocketOwnerAndMode(t *testing.T) {
 	owner, ok := stat.Sys().(*syscall.Stat_t)
 	if !ok || owner.Uid != uint32(os.Geteuid()) || stat.Mode().Perm() != 0o600 {
 		t.Fatalf("socket owner/mode not protected: %v", stat)
+	}
+}
+
+func TestControlSocketUsesGroupWithoutDroppingPeerUIDCheck(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	path := filepath.Join(shortSocketDir(t), "control.sock")
+	listener, err := Listen(path, uid+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("socket owner unavailable")
+	}
+	if uid == 0 {
+		if owner.Uid != uid+1 || info.Mode().Perm() != 0o600 {
+			t.Fatalf("root Guard socket is not Agent-owned 0600: %v", info)
+		}
+		return
+	}
+	if owner.Uid != uid || owner.Gid != uint32(os.Getegid()) || info.Mode().Perm() != 0o660 {
+		t.Fatalf("non-root Agent socket is not Agent:control-group 0660: %v", info)
+	}
+	if peer, ok := listener.(*peerListener); !ok || peer.allowedUID != uid+1 {
+		t.Fatal("desktop UID authentication was widened to group membership")
 	}
 }
 
@@ -106,9 +140,10 @@ func TestReclaimStaleSocketAfterProvisionalBind(t *testing.T) {
 			t.Fatalf("half-initialized socket still exists: %v", err)
 		}
 	} else {
-		// A non-root owner never qualifies for provisional recovery.
-		if err := ReclaimStaleSocket(path, uint32(os.Geteuid())); err == nil {
-			t.Fatal("reclaimed an insecure non-root socket mode")
+		// An Agent-owned provisional socket may be reclaimed only below a
+		// trusted non-writable directory and after proving no live listener.
+		if err := ReclaimStaleSocket(path, uint32(os.Geteuid())); err != nil {
+			t.Fatalf("safe Agent-owned provisional socket was not reclaimed: %v", err)
 		}
 	}
 }

@@ -5,7 +5,15 @@ import { z } from "zod";
 import { createInspectionStore } from "../inspection-store.js";
 import { openZip } from "./zip-utils.js";
 
-const probeKey = z.enum(["process_cmdlines", "service_version", "config_grep", "port_listen_check"]);
+const probeKey = z.enum([
+	"process_cmdlines",
+	"service_version",
+	"config_grep",
+	"port_listen_check",
+	"software_inventory_search",
+	"config_audit",
+	"file_indicator_check",
+]);
 const rule = z.strictObject({
 	id: z.string().regex(/^[A-Za-z0-9_.:-]{1,160}$/),
 	category: z.string().trim().min(1).max(160),

@@ -6,12 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
-	"sentinel-inspect/agent/internal/auditlog"
-	"sentinel-inspect/agent/internal/guard"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+	"sentinel-inspect/agent/internal/auditlog"
+	"sentinel-inspect/agent/internal/guard"
 )
 
 const windowsGuardServiceName = "SentinelGuard"
@@ -31,10 +32,28 @@ func platformRunGuard(supervisor *guard.Supervisor, log *auditlog.Log) error {
 	if user.User.Sid.String() != "S-1-5-18" {
 		return errors.New("SentinelGuard service must run as LocalSystem")
 	}
+	var hostShutdown atomic.Bool
+	supervisor.HostShutdownObserved = hostShutdown.Load
 	handler := &guardService{
 		run: supervisor.Run,
 		audit: func(kind, action string) {
-			_, _ = log.Append(kind, map[string]any{"source": "guard", "action": action}, time.Now())
+			if kind == "host_shutdown" {
+				hostShutdown.Store(true)
+				_ = supervisor.RecordHostShutdown(action)
+				return
+			}
+			detail := map[string]any{"source": "guard", "action": action}
+			if kind == "tamper_detected" {
+				detail["offlineReason"] = "未获管理端授权尝试通过 Windows 服务管理器停止守护服务"
+			}
+			event, err := log.Append(kind, detail, time.Now())
+			if err == nil && kind == "tamper_detected" {
+				go func() {
+					reportCtx, reportCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer reportCancel()
+					_ = supervisor.Report(reportCtx, event)
+				}()
+			}
 		},
 	}
 	return svc.Run(windowsGuardServiceName, handler)
@@ -77,10 +96,10 @@ func (h *guardService) Execute(_ []string, requests <-chan svc.ChangeRequest, st
 			case svc.Interrogate:
 				status <- running
 			case svc.PreShutdown, svc.Shutdown:
+				status <- svc.Status{State: svc.StopPending, WaitHint: 5000}
 				h.audit("host_shutdown", "Windows SCM shutdown")
 				cancel()
 				<-ended
-				status <- svc.Status{State: svc.StopPending}
 				return false, 0
 			case svc.Stop:
 				h.audit("tamper_detected", "unauthorized Windows SCM stop")

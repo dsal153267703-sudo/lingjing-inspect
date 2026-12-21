@@ -418,5 +418,22 @@ export function createInventoryStore(db: DatabaseSync) {
 		deleteComponent(id: string): boolean {
 			return deleteComponentStmt.run(id).changes > 0;
 		},
+		transaction<T>(fn: () => T): T {
+			const sp = `inv_${randomUUID().replace(/-/g, "")}`;
+			db.exec(`SAVEPOINT ${sp}`);
+			try {
+				const result = fn();
+				db.exec(`RELEASE SAVEPOINT ${sp}`);
+				return result;
+			} catch (error) {
+				try {
+					db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+					db.exec(`RELEASE SAVEPOINT ${sp}`);
+				} catch {
+					/* ignore secondary rollback error */
+				}
+				throw error;
+			}
+		},
 	};
 }

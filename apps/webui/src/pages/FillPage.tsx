@@ -32,6 +32,17 @@ interface EvidenceUpload {
 const blank = (): Draft => ({ verdict: "", evidenceText: "", files: [] });
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const media = new Set(["image/png", "image/jpeg", "text/plain", "application/pdf"]);
+const evidenceRequirementLabels: Record<FillItem["required_evidence"], string> = {
+	text: "需填写文字说明",
+	screenshot: "需上传截图图片",
+	command_output: "需填写或上传命令输出",
+	file: "需上传佐证附件",
+};
+function formatFileSize(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+	return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 const publicRequest = {
 	credentials: "omit" as const,
 	cache: "no-store" as const,
@@ -46,6 +57,7 @@ export function FillPage({ token }: { token: string }) {
 	const [done, setDone] = useState(false);
 	const [disputeOpen, setDisputeOpen] = useState(false);
 	const [disputeReason, setDisputeReason] = useState("");
+	const [dragItemId, setDragItemId] = useState<string | null>(null);
 	const base = `/api/fill/${token}`;
 
 	useEffect(() => {
@@ -166,7 +178,7 @@ export function FillPage({ token }: { token: string }) {
 	return (
 		<main className="fill-page">
 			<header className="fill-header">
-				<strong>SentinelInspect</strong>
+				<strong>灵镜智查</strong>
 				<span>责任人排查填报</span>
 			</header>
 			{error && (
@@ -243,15 +255,82 @@ export function FillPage({ token }: { token: string }) {
 										value={drafts[item.id]?.evidenceText ?? ""}
 										onChange={(event) => edit(item.id, { evidenceText: event.target.value })}
 									/>
-									<label htmlFor={`files-${item.id}`}>截图／日志证据（单件 ≤8 MiB）</label>
-									<input
-										id={`files-${item.id}`}
-										type="file"
-										multiple
-										accept="image/png,image/jpeg,text/plain,application/pdf"
-										onChange={(event) => edit(item.id, { files: Array.from(event.target.files ?? []) })}
-									/>
-									<small>要求：{item.required_evidence}</small>
+									<label htmlFor={`files-${item.id}`}>上传截图或日志附件（单个不超过 8 MB）</label>
+									<fieldset
+										aria-label="证据附件上传区"
+										className={`fill-dropzone${dragItemId === item.id ? " is-dragging" : ""}`}
+										onDragEnter={(event) => {
+											event.preventDefault();
+											setDragItemId(item.id);
+										}}
+										onDragOver={(event) => {
+											event.preventDefault();
+											setDragItemId(item.id);
+										}}
+										onDragLeave={(event) => {
+											event.preventDefault();
+											setDragItemId(null);
+										}}
+										onDrop={(event) => {
+											event.preventDefault();
+											setDragItemId(null);
+											const dropped = Array.from(event.dataTransfer.files ?? []);
+											if (dropped.length > 0) {
+												const existing = drafts[item.id]?.files ?? [];
+												edit(item.id, { files: [...existing, ...dropped].slice(0, 16) });
+											}
+										}}
+									>
+										<input
+											id={`files-${item.id}`}
+											className="fill-file-input"
+											type="file"
+											multiple
+											accept="image/png,image/jpeg,text/plain,application/pdf"
+											onChange={(event) => {
+												const picked = Array.from(event.target.files ?? []);
+												if (picked.length > 0) {
+													const existing = drafts[item.id]?.files ?? [];
+													edit(item.id, { files: [...existing, ...picked].slice(0, 16) });
+												}
+											}}
+										/>
+										<label htmlFor={`files-${item.id}`} className="fill-dropzone-trigger">
+											<span className="fill-dropzone-icon" aria-hidden="true">
+												↑
+											</span>
+											<span className="fill-dropzone-copy">
+												<strong>拖拽附件到此区域，或点击选择文件</strong>
+												<span>支持 PNG / JPG 截图、TXT 日志与 PDF 文档</span>
+											</span>
+											<span className="fill-dropzone-btn">选择附件</span>
+										</label>
+										{(drafts[item.id]?.files.length ?? 0) > 0 && (
+											<ul className="fill-file-list">
+												{(drafts[item.id]?.files ?? []).map((file, fileIndex) => (
+													<li key={`${file.name}-${fileIndex}`} className="fill-file-chip">
+														<span className="fill-file-name" title={file.name}>
+															{file.name}
+														</span>
+														<span className="fill-file-size">{formatFileSize(file.size)}</span>
+														<button
+															type="button"
+															className="fill-file-remove"
+															aria-label={`移除附件 ${file.name}`}
+															onClick={() =>
+																edit(item.id, {
+																	files: (drafts[item.id]?.files ?? []).filter((_, idx) => idx !== fileIndex),
+																})
+															}
+														>
+															×
+														</button>
+													</li>
+												))}
+											</ul>
+										)}
+									</fieldset>
+									<small>材料要求：{evidenceRequirementLabels[item.required_evidence]}</small>
 								</section>
 							))}
 							<div className="fill-actions">

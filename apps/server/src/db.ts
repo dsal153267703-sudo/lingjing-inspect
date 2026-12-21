@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 export const DEFAULT_DATABASE_PATH = resolve("data/sentinel.db");
 
 export const SCHEMA_SQL = `PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA busy_timeout=5000;
 PRAGMA foreign_keys=ON;
 
 -- ==================== 一、内部资产与 SBOM 领域 ====================
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
   label TEXT NOT NULL,
   token_hash TEXT UNIQUE NOT NULL,            -- 仅存 SHA-256，不存明文
   default_system_id TEXT REFERENCES business_systems(id) ON DELETE SET NULL,
+  bound_agent_id TEXT,                         -- 非空时仅允许该终端使用；NULL 为已预登记历史终端的共享鉴权令牌，不自动建终端
   revoked INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   last_used_at INTEGER
@@ -61,11 +64,32 @@ CREATE TABLE IF NOT EXISTS check_agents (
   stale INTEGER NOT NULL DEFAULT 0,
   token_id TEXT NOT NULL REFERENCES agent_tokens(id),
   device_secret_enc TEXT NOT NULL,            -- AES-256-GCM 加密存储的单端对称密钥（用于离线挑战验签与 audit.wal）
+  guard_secret_enc TEXT,                       -- 独立 Guard 密钥；未配置时绝不能授予关机宽限
   last_heartbeat_at INTEGER NOT NULL,
+  last_hello_at INTEGER NOT NULL DEFAULT 0,
   last_boot_id TEXT NOT NULL DEFAULT '',
+  abnormal_acked_at INTEGER NOT NULL DEFAULT 0,
+  wal_ack_sequence INTEGER NOT NULL DEFAULT 0,
+  wal_ack_signature TEXT NOT NULL DEFAULT '',
+  wal_ack_bytes INTEGER NOT NULL DEFAULT 0,
+  guard_wal_bytes INTEGER NOT NULL DEFAULT 0,
+  legacy_guard_wal_bytes INTEGER NOT NULL DEFAULT 0,
+  guard_quota_v2_migrated INTEGER NOT NULL DEFAULT 0,
+  legacy_guard_wal_ack_sequence INTEGER NOT NULL DEFAULT 0,
+  legacy_guard_wal_ack_signature TEXT NOT NULL DEFAULT '',
+  guard_wal_ack_sequence INTEGER NOT NULL DEFAULT 0,
+  guard_wal_ack_signature TEXT NOT NULL DEFAULT '',
+  guard_provisioned_at INTEGER NOT NULL DEFAULT 0,
+  guard_last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+  guard_last_heartbeat_occurred_at INTEGER NOT NULL DEFAULT 0,
+  guard_last_heartbeat_nonce TEXT NOT NULL DEFAULT '',
+  guard_last_heartbeat_boot_id TEXT NOT NULL DEFAULT '',
+  guard_session_nonce TEXT NOT NULL DEFAULT '', -- manager-issued only through independent Guard heartbeat response
+  guard_stale_alerted_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_agents_token ON check_agents(token_id);
 
 CREATE TABLE IF NOT EXISTS system_assets (
   id TEXT PRIMARY KEY,
@@ -126,6 +150,19 @@ CREATE TABLE IF NOT EXISTS agent_audit_events (
   recorded_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_agent_time ON agent_audit_events(agent_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_agent_recorded ON agent_audit_events(agent_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_agent_walseq ON agent_audit_events(
+  agent_id,
+  CASE WHEN json_valid(detail_json) THEN CAST(json_extract(detail_json,'$.walSequence') AS INTEGER) END
+);
+CREATE INDEX IF NOT EXISTS idx_audit_guard_walseq ON agent_audit_events(
+  agent_id,
+  CASE WHEN json_valid(detail_json) THEN CAST(json_extract(detail_json,'$.guardWalSequence') AS INTEGER) END
+);
+CREATE INDEX IF NOT EXISTS idx_audit_legacy_guard_walseq ON agent_audit_events(
+  agent_id,
+  CASE WHEN json_valid(detail_json) THEN CAST(json_extract(detail_json,'$.legacyWalSequence') AS INTEGER) END
+);
 
 CREATE TRIGGER IF NOT EXISTS trg_audit_no_update BEFORE UPDATE ON agent_audit_events
 BEGIN
@@ -159,6 +196,7 @@ CREATE TABLE IF NOT EXISTS inspection_notices (
   extracted_json TEXT NOT NULL,
   parse_status TEXT NOT NULL,                 -- parsing | parsed | failed | confirmed
   parse_error TEXT,
+  created_by TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -279,14 +317,62 @@ CREATE TABLE IF NOT EXISTS inspection_reports (
   markdown_content TEXT NOT NULL,
   html_content TEXT NOT NULL,
   created_by TEXT NOT NULL,
+  created_by_role TEXT NOT NULL DEFAULT 'admin',
+  scope_systems_json TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL
 );`;
+
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): boolean {
+	const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+	if (!cols.some((entry) => entry.name === column)) {
+		db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+		return true;
+	}
+	return false;
+}
 
 export function openDatabase(path: string = DEFAULT_DATABASE_PATH): DatabaseSync {
 	if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const db = new DatabaseSync(path);
 	try {
 		db.exec(SCHEMA_SQL);
+		// Existing tokens stay shared: legacy issuance did not record whether a token was
+		// single-device, so guessing from the number of enrolled agents could break them.
+		ensureColumn(db, "agent_tokens", "bound_agent_id", "TEXT");
+		ensureColumn(db, "inspection_notices", "created_by", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "inspection_reports", "created_by_role", "TEXT NOT NULL DEFAULT 'admin'");
+		ensureColumn(db, "inspection_reports", "scope_systems_json", "TEXT NOT NULL DEFAULT '[]'");
+		ensureColumn(db, "check_agents", "abnormal_acked_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "last_hello_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "wal_ack_sequence", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "wal_ack_signature", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "check_agents", "guard_secret_enc", "TEXT");
+		ensureColumn(db, "check_agents", "guard_wal_ack_sequence", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "guard_wal_ack_signature", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "check_agents", "guard_provisioned_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "guard_last_heartbeat_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "guard_last_heartbeat_occurred_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "guard_last_heartbeat_nonce", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "check_agents", "guard_last_heartbeat_boot_id", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "check_agents", "guard_session_nonce", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "check_agents", "guard_stale_alerted_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "wal_ack_bytes", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "legacy_guard_wal_bytes", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "guard_quota_v2_migrated", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "legacy_guard_wal_ack_sequence", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "check_agents", "legacy_guard_wal_ack_signature", "TEXT NOT NULL DEFAULT ''");
+		if (ensureColumn(db, "check_agents", "guard_wal_bytes", "INTEGER NOT NULL DEFAULT 0")) {
+			db.exec("UPDATE check_agents SET guard_quota_v2_migrated=0");
+		}
+		db.exec(`UPDATE check_agents SET guard_wal_bytes=(
+				SELECT COALESCE(SUM(length(CAST(detail_json AS BLOB))),0) FROM agent_audit_events
+				WHERE agent_id=check_agents.id AND json_valid(detail_json)
+				AND json_extract(detail_json,'$.reportSource')='guard_http_v2'
+			), legacy_guard_wal_bytes=(
+				SELECT COALESCE(SUM(length(CAST(detail_json AS BLOB))),0) FROM agent_audit_events
+				WHERE agent_id=check_agents.id AND json_valid(detail_json)
+				AND json_extract(detail_json,'$.reportSource') IN ('guard_http','legacy_untrusted')
+			), guard_quota_v2_migrated=1 WHERE guard_quota_v2_migrated=0`);
 		// SQLite fires DELETE triggers for INSERT OR REPLACE only with recursive triggers enabled.
 		// Without this, REPLACE could silently overwrite an append-only audit identity.
 		db.exec("PRAGMA recursive_triggers=ON;");

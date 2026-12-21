@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -21,7 +20,7 @@ type peerListener struct {
 	allowedUID uint32
 }
 
-func DefaultAddress() string { return "/run/sentinel-agent/control.sock" }
+func DefaultAddress() string { return "/run/sentinel-agent/control/control.sock" }
 
 // ReclaimStaleSocket is called only by a service process before Listen. A
 // SIGKILL leaves a Unix socket pathname behind; Listen itself deliberately
@@ -82,13 +81,13 @@ func verifyTrustedSocketPath(address string) error {
 		if !ok || !info.IsDir() {
 			return fmt.Errorf("IPC socket ancestor is not a real directory: %s", dir)
 		}
-		// Only the real root-owned sticky /tmp is an exception to the
-		// non-writable rule. A root service therefore requires root-owned
-		// ancestors throughout; a non-root unit test may own its /tmp child.
+		// A root Guard never trusts an Agent-owned ancestor. A dedicated
+		// non-root Agent may own its control directory, but no ancestor may
+		// be writable by its group or by other users.
 		if dir == "/tmp" && owner.Uid == 0 && info.Mode()&os.ModeSticky != 0 {
-			// Sticky semantics protect the root/service-owned next component.
+			// Sticky semantics protect the service-owned next component.
 		} else if info.Mode().Perm()&0o022 != 0 ||
-			(owner.Uid != 0 && !(serviceUID != 0 && owner.Uid == serviceUID && strings.HasPrefix(dir, "/tmp/"))) {
+			(owner.Uid != 0 && !(serviceUID != 0 && owner.Uid == serviceUID)) {
 			return fmt.Errorf("IPC socket ancestor is writable or not service-owned: %s", dir)
 		}
 		if dir == "/" {
@@ -102,11 +101,22 @@ func verifyReclaimableSocket(info os.FileInfo, allowedUID uint32) error {
 	if !ok || info.Mode()&os.ModeSocket == 0 {
 		return errors.New("IPC path is not an expected private Unix socket")
 	}
-	// ListenUnix binds before Chown/Chmod; SIGKILL in that short interval
-	// leaves a root-owned provisional socket (usually 0755). It is safe to
-	// reclaim only after the trusted path and ECONNREFUSED/inode checks above.
-	if owner.Uid == 0 || (owner.Uid == allowedUID && info.Mode().Perm() == 0o600) {
+	// A SIGKILL between bind and chmod may leave an owner-owned provisional
+	// 0755 socket. The trusted ancestor, dead-listener and inode checks above
+	// are required before reclaiming even this narrow provisional state.
+	uid := uint32(os.Geteuid())
+	mode := info.Mode().Perm()
+	if uid == 0 && owner.Uid == 0 && (mode == 0o755 || mode == 0o600) {
 		return nil
+	}
+	if uid == 0 && owner.Uid == allowedUID && mode == 0o600 {
+		return nil
+	}
+	if uid != 0 && owner.Uid == uid {
+		if mode == 0o755 || (allowedUID != 0 && allowedUID != uid && mode == 0o660) ||
+			((allowedUID == 0 || allowedUID == uid) && mode == 0o600) {
+			return nil
+		}
 	}
 	return errors.New("IPC socket has an unexpected owner or mode")
 }
@@ -129,7 +139,7 @@ func (l *peerListener) Accept() (net.Conn, error) {
 				}
 			})
 		}
-		if err == nil && checked && uid == l.allowedUID && pid > 0 {
+		if err == nil && checked && (uid == l.allowedUID || uid == 0) && pid > 0 {
 			return conn, nil
 		}
 		_ = conn.Close()
@@ -171,11 +181,14 @@ func PeerPID(conn net.Conn) (int, error) {
 // process's socket. A root service may select one authorized desktop UID:
 // ownership of this 0600 socket is transferred to that UID, while SO_PEERCRED
 // still rejects every other UID. The caller must choose an address whose
-// parent directory the authorized user can traverse. Guard should use a
-// separate address with allowedUID=0 and a root-private parent directory.
+// parent directory the authorized user can traverse. A non-root Agent cannot
+// chown a socket to the desktop user: the installer instead provisions a
+// dedicated control group and an Agent-owned 0710 parent; the socket is 0660
+// while SO_PEERCRED still requires the exact desktop UID. Guard uses a
+// root-owned 0711 parent and a 0600 socket owned by the Agent UID.
 func Listen(address string, allowedUID uint32) (net.Listener, error) {
-	if !filepath.IsAbs(address) {
-		return nil, errors.New("IPC socket path must be absolute")
+	if err := verifyTrustedSocketPath(address); err != nil {
+		return nil, err
 	}
 	if _, err := os.Lstat(address); err == nil {
 		return nil, errors.New("IPC socket path already exists")
@@ -190,11 +203,25 @@ func Listen(address string, allowedUID uint32) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = os.Chown(address, int(allowedUID), -1); err != nil {
-		_ = ln.Close()
-		return nil, err
+	uid := uint32(os.Geteuid())
+	mode := os.FileMode(0o600)
+	ownerUID := allowedUID
+	if uid == 0 {
+		if err = os.Chown(address, int(allowedUID), -1); err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+	} else {
+		ownerUID = uid
+		if allowedUID != 0 && allowedUID != uid {
+			if os.Getegid() == 0 {
+				_ = ln.Close()
+				return nil, errors.New("non-root control socket requires a non-root dedicated group")
+			}
+			mode = 0o660
+		}
 	}
-	if err = os.Chmod(address, 0o600); err != nil {
+	if err = os.Chmod(address, mode); err != nil {
 		_ = ln.Close()
 		return nil, err
 	}
@@ -204,7 +231,8 @@ func Listen(address string, allowedUID uint32) (net.Listener, error) {
 		return nil, err
 	}
 	meta, ok := stat.Sys().(*syscall.Stat_t)
-	if !ok || meta.Uid != allowedUID || stat.Mode().Perm() != 0o600 {
+	if !ok || meta.Uid != ownerUID || stat.Mode().Perm() != mode ||
+		(uid != 0 && meta.Gid != uint32(os.Getegid())) {
 		_ = ln.Close()
 		return nil, errors.New("local IPC socket ownership or mode verification failed")
 	}

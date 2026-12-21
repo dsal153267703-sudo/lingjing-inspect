@@ -3,6 +3,7 @@ package auditlog
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,6 +74,56 @@ func TestAppendReopenAndProtocolProjection(t *testing.T) {
 	}
 }
 
+func TestAppendRejectsDetailsThatCannotBeSafelyReplayed(t *testing.T) {
+	_, _, log := fixture(t)
+	for name, detail := range map[string]map[string]any{
+		"decimal":              {"ratio": 1.5},
+		"unsafe integer":       {"count": int64(9007199254740992)},
+		"reserved sequence":    {"walSequence": 1},
+		"reserved signature":   {"walSignature": "x"},
+		"reserved predecessor": {"walPrevious": "x"},
+		"reserved source":      {"reportSource": "x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := log.Append("host_shutdown", detail, time.Now()); err == nil {
+				t.Fatal("unsyncable signed detail was accepted")
+			}
+		})
+	}
+	snapshot, err := log.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	if snapshot.Count() != 0 {
+		t.Fatal("rejected detail mutated the WAL")
+	}
+}
+
+// Measures durable append cost, including a complete SHA-256 read of the WAL
+// and the authenticated checkpoint, at two realistic queue sizes.
+func BenchmarkAuditAppendGrowth(b *testing.B) {
+	for _, count := range []int{1000, 2000} {
+		b.Run(fmt.Sprintf("events_%d", count), func(b *testing.B) {
+			for run := 0; run < b.N; run++ {
+				path := filepath.Join(b.TempDir(), "audit.wal")
+				log, err := Open(path, "node-1", bytes.Repeat([]byte{0x2a}, 32))
+				if err != nil {
+					b.Fatal(err)
+				}
+				for index := 0; index < count; index++ {
+					if _, err := log.Append("host_shutdown", map[string]any{"index": index}, time.UnixMilli(1700000000000+int64(index))); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := log.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestTamperTruncateAndWrongIdentityFailClosed(t *testing.T) {
 	path, key, log := fixture(t)
 	if _, err := log.Append("host_shutdown", map[string]any{"source": "fixture"}, time.Now()); err != nil {
@@ -110,6 +161,125 @@ func TestTamperTruncateAndWrongIdentityFailClosed(t *testing.T) {
 	}
 	if _, err = Open(path, "node-1", key); err == nil {
 		t.Fatal("truncated WAL accepted")
+	}
+}
+
+func TestCachedAppendRejectsSameLengthTamperAndHeadEdit(t *testing.T) {
+	path, _, log := fixture(t)
+	for index := 0; index < 2; index++ {
+		if _, err := log.Append("host_shutdown", map[string]any{"source": "fixture"}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := bytes.Replace(original, []byte("fixture"), []byte("altered"), 1)
+	if bytes.Equal(original, tampered) || len(original) != len(tampered) {
+		t.Fatal("same-length tamper fixture failed")
+	}
+	if err := os.WriteFile(path, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append("host_shutdown", map[string]any{}, time.Now()); err == nil {
+		t.Fatal("cached append accepted same-length WAL tamper")
+	}
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	headPath := path + ".head"
+	head, err := os.ReadFile(headPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedHead := bytes.Replace(head, []byte(`"seq":2`), []byte(`"seq":1`), 1)
+	if bytes.Equal(head, tamperedHead) {
+		t.Fatal("checkpoint tamper fixture failed")
+	}
+	if err := os.WriteFile(headPath, tamperedHead, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append("host_shutdown", map[string]any{}, time.Now()); err == nil {
+		t.Fatal("cached append accepted checkpoint tamper")
+	}
+}
+
+func TestCachedAppendAcceptsInterleavedIndependentWriters(t *testing.T) {
+	path, key, first := fixture(t)
+	second, err := Open(path, "node-1", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	var previous string
+	for index := 0; index < 20; index++ {
+		writer := first
+		if index%2 != 0 {
+			writer = second
+		}
+		event, err := writer.Append("host_shutdown", map[string]any{"index": index}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.Sequence != uint64(index+1) || event.Previous != previous {
+			t.Fatalf("interleaved writer lost chain at %d: %+v", index, event)
+		}
+		previous = event.Signature
+	}
+	verified, err := Open(path, "node-1", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verified.Close()
+	snapshot, err := verified.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	if snapshot.Count() != 20 || snapshot.Signature() != previous {
+		t.Fatal("interleaved WAL failed independent full-chain validation")
+	}
+}
+
+func TestVerifiedWALDescriptorRejectsPathReplacement(t *testing.T) {
+	path, _, log := fixture(t)
+	if _, err := log.Append("host_shutdown", map[string]any{"source": "fixture"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verified.Close()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPath := path + ".other"
+	if err := os.WriteFile(otherPath, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(otherPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := log.ensureCurrentWALFile(other); err == nil {
+		t.Fatal("different inode with identical signed bytes accepted as active WAL")
+	}
+	if err := os.Rename(path, path+".displaced"); err != nil {
+		// Some Windows filesystems disallow replacing an open file. In that case
+		// the kernel itself blocks this race; the other-inode rejection above
+		// remains mandatory on every platform.
+		t.Logf("filesystem blocked open-file path replacement: %v", err)
+		return
+	}
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.ensureCurrentWALFile(verified); err == nil {
+		t.Fatal("validated descriptor accepted a replacement WAL path")
 	}
 }
 

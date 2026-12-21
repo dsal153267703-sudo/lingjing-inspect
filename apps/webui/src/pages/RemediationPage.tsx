@@ -1,6 +1,8 @@
 import { Alert, Button, Card, Empty, Flex, Input, Modal, Select, Space, Statistic, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiJson, postJson } from "../lib/api.js";
+import { remediationActionLabel, remediationStatusMeta } from "../lib/labels.js";
+import { type ConsoleUserSession, hasRemediationPermission } from "../shell/navigation.js";
 
 interface Campaign {
 	id: string;
@@ -45,16 +47,6 @@ interface Progress {
 	byDepartment: Record<string, { total: number; closed: number; onTime: number; overdue: number }>;
 }
 type Action = "submit" | "dispute" | "escalate" | "finalize" | "resolve";
-const labels: Record<string, string> = {
-	open: "待整改",
-	in_progress: "整改中",
-	pending_verify: "待核验",
-	verified_closed: "人工核验闭环",
-	overdue: "已逾期",
-	disputed: "误报争议",
-	escalated: "人工升级",
-	accepted_risk: "已接受风险",
-};
 const emptyProgress: Progress = {
 	total: 0,
 	closed: 0,
@@ -73,7 +65,15 @@ export function remediationNeedsHuman(task: Pick<RemediationTask, "status">): bo
 	return manual.has(task.status) || task.status === "pending_verify";
 }
 
-export function RemediationPage() {
+export function RemediationPage({ currentUser }: { currentUser?: ConsoleUserSession | undefined } = {}) {
+	const canViewLogs = hasRemediationPermission(currentUser, "remediation:read");
+	const canSubmit = hasRemediationPermission(currentUser, "remediation:submit");
+	const canDispute = hasRemediationPermission(currentUser, "remediation:dispute");
+	const canEscalate = hasRemediationPermission(currentUser, "remediation:escalate");
+	const canRetest = hasRemediationPermission(currentUser, "remediation:retest");
+	const canFinalize = !currentUser || currentUser.role === "admin";
+	const canResolve = !currentUser || currentUser.role === "admin";
+	const canScan = hasRemediationPermission(currentUser, "remediation:scan");
 	const [campaigns, setCampaigns] = useState<Campaign[]>([]);
 	const [systems, setSystems] = useState<System[]>([]);
 	const [campaignId, setCampaignId] = useState("");
@@ -173,7 +173,7 @@ export function RemediationPage() {
 		await act(async () => {
 			const result = await postJson<{ dueSoon: number; overdue: number; queued: number }>("/api/remediation/scan", {});
 			await refresh(campaignId);
-			setInfo(`SLA 扫描完成：临期 ${result.dueSoon}，逾期 ${result.overdue}，待补发 ${result.queued}`);
+			setInfo(`期限扫描完成：临期 ${result.dueSoon}，逾期 ${result.overdue}，待补发 ${result.queued}`);
 		});
 	}
 	async function viewLogs(task: RemediationTask): Promise<void> {
@@ -202,7 +202,11 @@ export function RemediationPage() {
 					placeholder="全部专项"
 					value={campaignId || undefined}
 					options={campaigns.map((item) => ({ label: item.title, value: item.id }))}
-					onChange={(value: string | undefined) => void refresh(value ?? "")}
+					onChange={(value: string | undefined) =>
+						void refresh(value ?? "").catch((cause: unknown) =>
+							setError(cause instanceof Error ? cause.message : "整改数据加载失败"),
+						)
+					}
 				/>
 				<Input.Search
 					aria-label="搜索整改工单"
@@ -220,12 +224,21 @@ export function RemediationPage() {
 					options={departments.map((value) => ({ label: value, value }))}
 					onChange={setDepartment}
 				/>
-				<Button loading={busy} onClick={() => void refresh(campaignId)}>
+				<Button
+					loading={busy}
+					onClick={() =>
+						void refresh(campaignId).catch((cause: unknown) =>
+							setError(cause instanceof Error ? cause.message : "整改数据加载失败"),
+						)
+					}
+				>
 					刷新
 				</Button>
-				<Button loading={busy} onClick={() => void scan()}>
-					执行 SLA 扫描
-				</Button>
+				{canScan ? (
+					<Button loading={busy} onClick={() => void scan()}>
+						检查临期与逾期
+					</Button>
+				) : null}
 			</Space>
 			<Flex gap={12} wrap>
 				<Card>
@@ -265,9 +278,11 @@ export function RemediationPage() {
 							description={
 								<Space wrap>
 									<span>{task.dispute_reason ?? "尚无书面说明"}</span>
-									<Button size="small" onClick={() => openAction(task, "resolve")}>
-										人工处置
-									</Button>
+									{canResolve ? (
+										<Button size="small" onClick={() => openAction(task, "resolve")}>
+											人工处置
+										</Button>
+									) : null}
 								</Space>
 							}
 						/>
@@ -290,67 +305,79 @@ export function RemediationPage() {
 						{ title: "整改事项", dataIndex: "title" },
 						{
 							title: "状态",
-							render: (_: unknown, task: RemediationTask) => (
-								<Tag
-									color={
-										manual.has(task.status)
-											? "orange"
-											: task.status === "overdue"
-												? "red"
-												: task.status === "verified_closed"
-													? "green"
-													: "blue"
-									}
-								>
-									{labels[task.status] ?? task.status}
-								</Tag>
-							),
+							render: (_: unknown, task: RemediationTask) => {
+								const meta = remediationStatusMeta(task.status);
+								return <Tag color={meta.color}>{meta.label}</Tag>;
+							},
 						},
 						{ title: "截止", dataIndex: "due_at", render: dateTime },
 						{ title: "催办", dataIndex: "remind_count" },
 						{
 							title: "操作",
-							render: (_: unknown, task: RemediationTask) => (
-								<Space wrap>
-									<Button size="small" onClick={() => void viewLogs(task)}>
-										日志
-									</Button>
-									{actionable.has(task.status) ? (
-										<>
-											<Button size="small" disabled={!task.owner_id} onClick={() => openAction(task, "submit")}>
-												登记已整改
+							render: (_: unknown, task: RemediationTask) => {
+								const isActionable = actionable.has(task.status);
+								const isPendingVerify = task.status === "pending_verify";
+								const isManual = manual.has(task.status);
+								const hasAny =
+									canViewLogs ||
+									(isActionable && (canSubmit || canDispute || canEscalate)) ||
+									(isPendingVerify && (canRetest || canFinalize)) ||
+									(isManual && canResolve);
+								if (!hasAny) return <Typography.Text type="secondary">—</Typography.Text>;
+								return (
+									<Space wrap>
+										{canViewLogs ? (
+											<Button size="small" onClick={() => void viewLogs(task)}>
+												日志
 											</Button>
-											<Button size="small" disabled={!task.owner_id} onClick={() => openAction(task, "dispute")}>
-												提交争议
+										) : null}
+										{isActionable ? (
+											<>
+												{canSubmit ? (
+													<Button size="small" disabled={!task.owner_id} onClick={() => openAction(task, "submit")}>
+														登记已整改
+													</Button>
+												) : null}
+												{canDispute ? (
+													<Button size="small" disabled={!task.owner_id} onClick={() => openAction(task, "dispute")}>
+														提交争议
+													</Button>
+												) : null}
+												{canEscalate ? (
+													<Button size="small" onClick={() => openAction(task, "escalate")}>
+														升级人工介入
+													</Button>
+												) : null}
+											</>
+										) : null}
+										{isPendingVerify ? (
+											<>
+												{canRetest ? (
+													<Button size="small" onClick={() => void retest(task)}>
+														只读复测
+													</Button>
+												) : null}
+												{canFinalize ? (
+													<Button size="small" type="primary" onClick={() => openAction(task, "finalize")}>
+														人工终审
+													</Button>
+												) : null}
+											</>
+										) : null}
+										{isManual && canResolve ? (
+											<Button size="small" onClick={() => openAction(task, "resolve")}>
+												处置
 											</Button>
-											<Button size="small" onClick={() => openAction(task, "escalate")}>
-												升级人工介入
-											</Button>
-										</>
-									) : null}
-									{task.status === "pending_verify" ? (
-										<>
-											<Button size="small" onClick={() => void retest(task)}>
-												只读复测
-											</Button>
-											<Button size="small" type="primary" onClick={() => openAction(task, "finalize")}>
-												人工终审
-											</Button>
-										</>
-									) : null}
-									{manual.has(task.status) ? (
-										<Button size="small" onClick={() => openAction(task, "resolve")}>
-											处置
-										</Button>
-									) : null}
-								</Space>
-							),
+										) : null}
+									</Space>
+								);
+							},
 						},
 					]}
 				/>
 			</Card>
 			<Modal
-				title={`${editing?.task.title ?? ""} · ${editing ? (labels[editing.task.status] ?? editing.task.status) : ""}`}
+				title={`${editing?.task.title ?? ""} · ${editing ? remediationStatusMeta(editing.task.status).label : ""}`}
 				open={editing !== null}
 				onCancel={() => setEditing(null)}
 				onOk={() => void applyAction()}
@@ -401,7 +428,11 @@ export function RemediationPage() {
 			>
 				<Space orientation="vertical" style={{ width: "100%" }}>
 					{logs.map((log) => (
-						<Card key={log.id} size="small" title={`${log.action} · ${dateTime(log.created_at)}`}>
+						<Card
+							key={log.id}
+							size="small"
+							title={`${remediationActionLabel(log.action)} · ${dateTime(log.created_at)}`}
+						>
 							<Typography.Paragraph style={{ whiteSpace: "pre-wrap" }}>{log.detail}</Typography.Paragraph>
 							<Typography.Text type="secondary">记录人：{log.actor}</Typography.Text>
 						</Card>

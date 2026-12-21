@@ -8,6 +8,7 @@ import { AgentExitAuth, calculateOfflineCode } from "../src/endpoint/exit-auth.j
 
 const agentId = "node-1";
 const secret = Buffer.alloc(32, 0x63);
+const agentSecret = Buffer.alloc(32, 0x41);
 let db: DatabaseSync;
 let store: ReturnType<typeof createAgentStore>;
 let auth: AgentExitAuth;
@@ -25,7 +26,8 @@ beforeEach(() => {
 		osArch: "amd64",
 		agentVersion: "1.0.0",
 		tokenId: token.id,
-		deviceSecret: secret,
+		deviceSecret: agentSecret,
+		guardSecret: secret,
 	});
 	auth = new AgentExitAuth(store);
 });
@@ -122,7 +124,7 @@ describe("manager-side exit authorization", () => {
 		expect(() => db.prepare("DELETE FROM agent_audit_events").run()).toThrow(/append-only/);
 	});
 
-	it("issues a Go-compatible one-time HMAC ExitPermit and records authorization", () => {
+	it("issues a Guard-key-signed one-time ExitPermit but stays protected until the independent Guard confirms it", () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(1_700_000_000_000);
 		const grant = approve();
@@ -141,14 +143,19 @@ describe("manager-side exit authorization", () => {
 				.update(`EXIT_PERMIT|${permit.agentId}|${permit.authId}|${permit.expiresAt}|${permit.nonce}`)
 				.digest("hex"),
 		);
+		expect(permit.signature).not.toBe(
+			createHmac("sha256", agentSecret)
+				.update(`EXIT_PERMIT|${permit.agentId}|${permit.authId}|${permit.expiresAt}|${permit.nonce}`)
+				.digest("hex"),
+		);
 		expect(encodeAgentFrame(reply).ok).toBe(true);
-		expect(store.getAgent(agentId)?.protectionState).toBe("exit_authorized");
+		expect(store.getAgent(agentId)?.protectionState).toBe("protected");
 		expect(store.getExitAuthorization(grant.authorization.id)).toMatchObject({
 			status: "used",
 			usedAt: 1_700_000_000_000,
 		});
 		expect(verify(grant.authorization.id, grant.code, "req-2").t).toBe("exit_denied");
-		expect(store.listAudit(agentId).map((event) => event.eventType)).toEqual(["exit_authorized"]);
+		expect(store.listAudit(agentId).map((event) => event.eventType)).toEqual(["exit_permit_issued"]);
 	});
 
 	it("calculates Go's RFC-4226 offline golden vector and pre-audits without storing the code", () => {

@@ -45,15 +45,16 @@ describe("SBOM import and impact matching", () => {
 			inventory.createSystem({ id: "sys-b", code: "B", name: "System B" });
 			const imported = importSbomDocument(inventory, "sys-a", cycloneDx);
 			expect(imported).toHaveLength(2);
+			const importedAt = imported.map((item) => item.collectedAt);
 			expect(imported[0]).toMatchObject({
 				name: "tomcat",
 				version: "9.0.84",
 				ecosystem: "maven",
 				source: "import_cdx",
 			});
-			expect(importSbomDocument(inventory, "sys-a", cycloneDx).map((item) => item.id)).toEqual(
-				imported.map((item) => item.id),
-			);
+			const repeatedImport = importSbomDocument(inventory, "sys-a", cycloneDx);
+			expect(repeatedImport.map((item) => item.id)).toEqual(imported.map((item) => item.id));
+			expect(repeatedImport.map((item) => item.collectedAt)).toEqual(importedAt);
 			const spdx = {
 				spdxVersion: "SPDX-2.3",
 				packages: [
@@ -187,6 +188,41 @@ describe("SBOM import and impact matching", () => {
 			db.close();
 		}
 	});
+	it("rejects semantic match persistence after authorization changes while the private model is pending", async () => {
+		const { db, inventory, inspection } = fixture();
+		try {
+			inventory.createSystem({ id: "sys-a", code: "A", name: "System A" });
+			let resolveDecision = (): void => undefined;
+			const decisionGate = new Promise<void>((done) => {
+				resolveDecision = done;
+			});
+			let modelStarted = false;
+			let authorized = true;
+			const input = {
+				campaignId: "campaign",
+				products: [],
+				scopeDescription: "Unversioned middleware",
+				inventory,
+				inspection,
+				semantic: async () => {
+					modelStarted = true;
+					await decisionGate;
+					return [{ systemId: "sys-a", confidence: 0.65, reason: "Private model decision" }];
+				},
+				authorizeSystem: (systemId: string) => {
+					if (!authorized || systemId !== "sys-a") throw new Error("authorization revoked");
+				},
+			};
+			const pending = matchCampaign(input);
+			expect(modelStarted).toBe(true);
+			authorized = false;
+			resolveDecision();
+			await expect(pending).rejects.toThrow("authorization revoked");
+			expect(inspection.listImpactMatches("campaign")).toEqual([]);
+		} finally {
+			db.close();
+		}
+	});
 
 	it("collects online Go agent SBOM only for its bound system", async () => {
 		const { db, inventory } = fixture();
@@ -207,7 +243,13 @@ describe("SBOM import and impact matching", () => {
 				deviceSecret: Buffer.from("fixture-secret"),
 			});
 			inventory.createAsset({ systemId: "sys-a", agentId: "agent-a" });
-			let sbomRows = [
+			let sbomRows: Array<{
+				Ecosystem: string;
+				Name: string;
+				Version: string;
+				Architecture: string;
+				InstallPath?: string;
+			}> = [
 				{ Ecosystem: "deb", Name: "openssl", Version: "1:3.0.11-1", Architecture: "arm64" },
 				{ Ecosystem: "npm", Name: "react", Version: "19.3.0", Architecture: "" },
 			];
@@ -224,8 +266,41 @@ describe("SBOM import and impact matching", () => {
 			const rows = await ingestAgentSbom({ inventory, systemId: "sys-a", agentId: "agent-a", gateway });
 			expect(rows).toHaveLength(2);
 			expect(rows[0]).toMatchObject({ ecosystem: "deb", source: "agent_deb", agentId: "agent-a" });
-			expect(await ingestAgentSbom({ inventory, systemId: "sys-a", agentId: "agent-a", gateway })).toHaveLength(2);
+			const firstComponent = rows[0];
+			if (!firstComponent) throw new Error("Expected first Agent component");
+			inventory.updateComponent(firstComponent.id, { collectedAt: time });
+			const collectionStartedAt = Date.now();
+			const repeatedCollection = await ingestAgentSbom({ inventory, systemId: "sys-a", agentId: "agent-a", gateway });
+			expect(repeatedCollection).toHaveLength(2);
+			expect(repeatedCollection[0]?.id).toBe(firstComponent.id);
+			expect(repeatedCollection[0]?.collectedAt).toBeGreaterThanOrEqual(collectionStartedAt);
+			expect(repeatedCollection[0]?.collectedAt).toBeLessThanOrEqual(Date.now());
+			expect(inventory.getComponent(firstComponent.id)?.collectedAt).toBe(repeatedCollection[0]?.collectedAt);
 			expect(inventory.listComponents("sys-a")).toHaveLength(2);
+			// Two installations of the same version remain independently attributable to their paths.
+			sbomRows = [
+				{ Ecosystem: "deb", Name: "openssl", Version: "1:3.0.11-1", Architecture: "arm64", InstallPath: "/opt/app-a" },
+				{ Ecosystem: "deb", Name: "openssl", Version: "1:3.0.11-1", Architecture: "arm64", InstallPath: "/opt/app-b" },
+				{ Ecosystem: "npm", Name: "react", Version: "19.3.0", Architecture: "" },
+			];
+			const separatePaths = await ingestAgentSbom({
+				inventory,
+				systemId: "sys-a",
+				agentId: "agent-a",
+				gateway,
+				scopes: ["os_pkg"],
+			});
+			expect(separatePaths.map((row) => row.installPath).sort()).toEqual(["", "/opt/app-a", "/opt/app-b"]);
+			expect(new Set(separatePaths.map((row) => row.id)).size).toBe(3);
+			expect(inventory.listComponents("sys-a")).toHaveLength(3);
+			const repeatedPaths = await ingestAgentSbom({
+				inventory,
+				systemId: "sys-a",
+				agentId: "agent-a",
+				gateway,
+				scopes: ["os_pkg"],
+			});
+			expect(repeatedPaths.map((row) => row.id)).toEqual(separatePaths.map((row) => row.id));
 			sbomRows = [{ Ecosystem: "deb", Name: "openssl", Version: "1:3.0.12-1", Architecture: "arm64" }];
 			expect(
 				await ingestAgentSbom({ inventory, systemId: "sys-a", agentId: "agent-a", gateway, scopes: ["os_pkg"] }),

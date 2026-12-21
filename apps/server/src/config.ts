@@ -48,18 +48,33 @@ export function parseServerConfig(argv: string[], env: NodeJS.ProcessEnv = proce
 	}
 	if (gatewayPort === httpPort) throw new Error("Gateway and manager ports must differ");
 	if (gatewayPort !== null && !tls) throw new Error("An independent agent gateway requires TLS");
+	const host = env.SENTINEL_HOST?.trim() || "0.0.0.0";
+	if (!tls && host !== "127.0.0.1" && host !== "::1" && host !== "localhost") {
+		throw new Error("--no-tls requires an explicit loopback SENTINEL_HOST (127.0.0.1, ::1, or localhost)");
+	}
 	const dataDir = resolve(env.SENTINEL_DATA_DIR ?? "data");
+	const explicitDownloads = env.SENTINEL_AGENT_DOWNLOADS ?? env.SENTINEL_AGENT_DOWNLOADS_DIR;
+	const defaultDataDownloads = join(dataDir, "agent-downloads");
+	const builtDistDownloads = resolve("dist/agents");
+	const downloadsDir = resolve(
+		explicitDownloads ??
+			(existsSync(defaultDataDownloads)
+				? defaultDataDownloads
+				: existsSync(builtDistDownloads)
+					? builtDistDownloads
+					: defaultDataDownloads),
+	);
 	return {
 		port: httpPort,
 		gatewayPort,
-		host: env.SENTINEL_HOST ?? "0.0.0.0",
+		host,
 		offline,
 		tls,
 		gateToken,
 		check,
 		dataDir,
 		webuiDist: resolve(env.SENTINEL_WEBUI_DIST ?? "apps/webui/dist"),
-		downloadsDir: resolve(env.SENTINEL_AGENT_DOWNLOADS ?? join(dataDir, "agent-downloads")),
+		downloadsDir,
 	};
 }
 
@@ -90,7 +105,13 @@ function oid(parts: number[]): Buffer {
 	return der(0x06, Buffer.from(encoded));
 }
 function integer(value: Buffer): Buffer {
-	return der(0x02, value[0] !== undefined && value[0] >= 0x80 ? Buffer.concat([Buffer.from([0]), value]) : value);
+	let offset = 0;
+	while (offset < value.length - 1 && value[offset] === 0) offset++;
+	const trimmed = value.subarray(offset);
+	return der(
+		0x02,
+		trimmed[0] !== undefined && trimmed[0] >= 0x80 ? Buffer.concat([Buffer.from([0]), trimmed]) : trimmed,
+	);
 }
 function generalizedTime(date: Date): Buffer {
 	return der(
@@ -121,7 +142,7 @@ function ipV4(value: string): Buffer | null {
 export function generateSelfSignedCertificate(env: NodeJS.ProcessEnv = process.env): { key: string; cert: string } {
 	const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 	const algorithm = seq(oid([1, 2, 840, 10045, 4, 3, 2]));
-	const commonName = seq(der(0x31, seq(oid([2, 5, 4, 3]), der(0x0c, Buffer.from("SentinelInspect manager")))));
+	const commonName = seq(der(0x31, seq(oid([2, 5, 4, 3]), der(0x0c, Buffer.from("LingJing Inspect manager")))));
 	const from = new Date(Date.now() - 60_000);
 	const to = new Date(Date.now() + 3650 * 24 * 60 * 60 * 1000);
 	const dns = new Set(
@@ -138,7 +159,7 @@ export function generateSelfSignedCertificate(env: NodeJS.ProcessEnv = process.e
 	const san = seq(oid([2, 5, 29, 17]), der(0x04, seq(...names)));
 	const extensions = der(0xa3, seq(san));
 	const serial = randomBytes(16);
-	serial[0] = (serial[0] ?? 0) & 0x7f;
+	serial[0] = (serial[0] ?? 0) & 0x7f || 0x01;
 	const tbs = seq(
 		der(0xa0, integer(Buffer.from([2]))),
 		integer(serial),

@@ -1,5 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db.js";
@@ -10,6 +11,41 @@ afterEach(() => {
 });
 
 describe("single sentinel.db schema", () => {
+	it("adds a nullable device binding to legacy tokens without guessing shared-token intent", () => {
+		const workspace = dirname(fileURLToPath(import.meta.url));
+		const directory = mkdtempSync(join(workspace, ".token-migration-"));
+		directories.push(directory);
+		const file = join(directory, "sentinel.db");
+		const legacy = new DatabaseSync(file);
+		try {
+			legacy.exec(`CREATE TABLE agent_tokens (
+				id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+				default_system_id TEXT, revoked INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL, last_used_at INTEGER
+			)`);
+			legacy
+				.prepare("INSERT INTO agent_tokens(id,label,token_hash,created_at) VALUES(?,?,?,?)")
+				.run("legacy-shared", "legacy shared token", "a".repeat(64), 1);
+		} finally {
+			legacy.close();
+		}
+		for (let attempt = 0; attempt < 2; attempt += 1) {
+			const migrated = openDatabase(file);
+			try {
+				const columns = migrated
+					.prepare("PRAGMA table_info(agent_tokens)")
+					.all()
+					.map((row) => row.name);
+				expect(columns).toContain("bound_agent_id");
+				expect(migrated.prepare("SELECT bound_agent_id FROM agent_tokens WHERE id='legacy-shared'").get()).toEqual({
+					bound_agent_id: null,
+				});
+			} finally {
+				migrated.close();
+			}
+		}
+	});
+
 	it("initializes all 18 tables, foreign keys, indexes and immutable-audit triggers", () => {
 		const db = openDatabase(":memory:");
 		try {

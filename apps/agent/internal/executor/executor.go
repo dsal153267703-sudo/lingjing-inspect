@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"sentinel-inspect/agent/internal/procutil"
 )
 
 const MaxOutput = 1 << 20
@@ -99,8 +101,10 @@ func Execute(ctx context.Context, checkType, templateID string, timeoutMS int) (
 		spec.executable = filepath.Join(root, "System32", spec.executable)
 	} else {
 		spec = linuxCommands[templateID]
+		spec.executable = resolveTrustedLinuxBinary(spec.executable)
 	}
 	cmd := exec.CommandContext(ctx, spec.executable, spec.args...)
+	procutil.ConfigureSilent(cmd)
 	// A private memory buffer is enough for one bounded response. Stderr is not
 	// returned because it can include host paths or service details.
 	var output limitedBuffer
@@ -176,4 +180,21 @@ func readBoundedFile(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
+}
+
+// resolveTrustedLinuxBinary resolves a fixed read-only system binary across
+// standard distro locations (/usr/bin, /bin, /usr/sbin, /sbin) without ever
+// consulting untrusted PATH entries, covering KylinOS, CentOS, Debian and Ubuntu.
+func resolveTrustedLinuxBinary(preferred string) string {
+	if st, err := os.Stat(preferred); err == nil && st.Mode().IsRegular() {
+		return preferred
+	}
+	base := filepath.Base(preferred)
+	for _, dir := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		candidate := filepath.Join(dir, base)
+		if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return preferred
 }

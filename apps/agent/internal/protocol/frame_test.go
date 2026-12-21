@@ -114,6 +114,28 @@ func TestSharedWireFixtures(t *testing.T) {
 	}
 }
 
+func TestSignedWALDetailRejectsDecimalsAndReservedMetadata(t *testing.T) {
+	base := Hello{T: "hello", AgentID: "agent-a", Hostname: "host-a", OSType: "linux", OSDistro: "Linux", OSArch: "amd64", IPAddrs: []string{}, AgentVersion: "1", BootID: "boot-a", PendingAudits: []PendingAudit{{EventID: "event-a", EventType: "host_shutdown", OccurredAt: 1, Signature: strings.Repeat("a", 64)}}}
+	for name, detail := range map[string]map[string]any{
+		"decimal":      {"ratio": 1.5},
+		"walSequence":  {"walSequence": 1},
+		"walSignature": {"walSignature": "x"},
+		"walPrevious":  {"walPrevious": "x"},
+		"reportSource": {"reportSource": "x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base.PendingAudits[0].Detail = detail
+			if _, err := EncodeUp(base); err == nil {
+				t.Fatal("signed WAL detail was accepted")
+			}
+		})
+	}
+	base.PendingAudits[0].Detail = map[string]any{"count": float64(2)}
+	if _, err := EncodeUp(base); err != nil {
+		t.Fatalf("decoded integral JSON number rejected: %v", err)
+	}
+}
+
 func TestRealAuditWALProjectsOnlyStrictPendingFields(t *testing.T) {
 	log, err := auditlog.Open(filepath.Join(t.TempDir(), "audit.wal"), "agent-a", bytes.Repeat([]byte{0x42}, 32))
 	if err != nil {
@@ -184,6 +206,7 @@ func TestFrameShapesAndDirections(t *testing.T) {
 		`{"t":"exit_grant_notice","authId":"a"}`,
 		`{"t":"sbom_collect","reqId":"q","scopes":["os_pkg","os_pkg"]}`,
 		`{"t":"welcome","agentId":"a","serverTime":1,"offlineExitEnabled":false,"deviceSecret":"no"}`,
+		`{"t":"welcome","agentId":"a","serverTime":1,"offlineExitEnabled":false,"deviceSecret":"` + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x62}, 32)) + `"}`,
 		`{"t":"welcome","agentId":"a","serverTime":1}`,
 		`{"t":"welcome","agentId":"a","serverTime":1,"offlineExitEnabled":false,"deviceSecret":""}`,
 		`{"t":"exit_approved","reqId":"q","exitPermit":{"agentId":"a","authId":"auth","nonce":"n","signature":"` + strings.Repeat("0", 64) + `"}}`,

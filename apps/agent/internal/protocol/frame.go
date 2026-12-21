@@ -19,6 +19,8 @@ import (
 const MaxFrameBytes = 8 << 20
 const MaxStreamBytes = 256 << 20
 const ChunkBytes = 512 << 10
+const MaxAuditBatchBytes = 1 << 20
+const MaxAuditBatchEvents = 256
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]*$`)
 var codePattern = regexp.MustCompile(`^[0-9]{8}$`)
@@ -31,6 +33,10 @@ var auditKinds = map[string]bool{
 
 func validID(id string) bool             { return len(id) > 0 && len(id) <= 160 && idPattern.MatchString(id) }
 func validString(s string, max int) bool { return len(s) > 0 && len(s) <= max }
+func validCursor(cursor WalCursor) bool {
+	return cursor.Sequence >= 0 && (cursor.Sequence == 0 && cursor.Signature == "" ||
+		cursor.Sequence > 0 && signaturePattern.MatchString(cursor.Signature))
+}
 
 func NewReqID() string   { return uuid.NewString() }
 func NewEventID() string { return uuid.NewString() }
@@ -61,6 +67,46 @@ func validDetail(detail map[string]any) bool {
 	return true
 }
 
+// Signed WAL details must round-trip identically through Go and JavaScript.
+func validAuditDetail(detail map[string]any) bool {
+	if !validDetail(detail) {
+		return false
+	}
+	const maxSafe = int64(9007199254740991)
+	for key, value := range detail {
+		switch key {
+		case "walSequence", "walSignature", "walPrevious", "reportSource":
+			return false
+		}
+		switch number := value.(type) {
+		case float32:
+			if !math.IsInf(float64(number), 0) && !math.IsNaN(float64(number)) &&
+				math.Trunc(float64(number)) == float64(number) && math.Abs(float64(number)) <= float64(maxSafe) {
+				continue
+			}
+			return false
+		case float64:
+			if math.IsInf(number, 0) || math.IsNaN(number) || math.Trunc(number) != number || math.Abs(number) > float64(maxSafe) {
+				return false
+			}
+		case int:
+			if int64(number) > maxSafe || int64(number) < -maxSafe {
+				return false
+			}
+		case int64:
+			if number > maxSafe || number < -maxSafe {
+				return false
+			}
+		case json.Number:
+			parsed, err := number.Int64()
+			if err != nil || parsed > maxSafe || parsed < -maxSafe {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 type PendingAudit struct {
 	EventID    string         `json:"eventId"`
 	EventType  string         `json:"eventType"`
@@ -68,18 +114,40 @@ type PendingAudit struct {
 	Detail     map[string]any `json:"detail"`
 	Signature  string         `json:"signature"`
 }
+type HelloAuthProof struct {
+	TS    int64  `json:"ts"`
+	Nonce string `json:"nonce"`
+	Sig   string `json:"sig"`
+}
 type Hello struct {
+	T             string          `json:"t"`
+	AgentID       string          `json:"agentId"`
+	Hostname      string          `json:"hostname"`
+	OSType        string          `json:"osType"`
+	OSDistro      string          `json:"osDistro"`
+	OSArch        string          `json:"osArch"`
+	IPAddrs       []string        `json:"ipAddrs"`
+	AgentVersion  string          `json:"agentVersion"`
+	GuardEnabled  bool            `json:"guardEnabled"`
+	BootID        string          `json:"bootId"`
+	PendingAudits []PendingAudit  `json:"pendingAudits"`
+	AuthProof     *HelloAuthProof `json:"authProof,omitempty"`
+	SyncVersion   int             `json:"syncVersion,omitempty"`
+	WalTip        *WalCursor      `json:"walTip,omitempty"`
+}
+type WalCursor struct {
+	Sequence  int    `json:"sequence"`
+	Signature string `json:"signature"`
+}
+type AuditBatch struct {
 	T             string         `json:"t"`
-	AgentID       string         `json:"agentId"`
-	Hostname      string         `json:"hostname"`
-	OSType        string         `json:"osType"`
-	OSDistro      string         `json:"osDistro"`
-	OSArch        string         `json:"osArch"`
-	IPAddrs       []string       `json:"ipAddrs"`
-	AgentVersion  string         `json:"agentVersion"`
-	GuardEnabled  bool           `json:"guardEnabled"`
-	BootID        string         `json:"bootId"`
-	PendingAudits []PendingAudit `json:"pendingAudits"`
+	StartSequence int            `json:"startSequence"`
+	Previous      string         `json:"previous"`
+	Events        []PendingAudit `json:"events"`
+}
+type AuditAck struct {
+	T string `json:"t"`
+	WalCursor
 }
 type HB struct {
 	T          string  `json:"t"`
@@ -128,7 +196,6 @@ type Welcome struct {
 	AgentID            string `json:"agentId"`
 	ServerTime         int64  `json:"serverTime"`
 	OfflineExitEnabled bool   `json:"offlineExitEnabled"`
-	DeviceSecret       string `json:"deviceSecret,omitempty"`
 }
 type SBOMCollect struct {
 	T      string   `json:"t"`
@@ -204,10 +271,12 @@ func DecodeDown(data []byte) (any, error) {
 	var out any
 	var required, optional []string
 	switch tag.T {
+	case "audit_ack":
+		out = &AuditAck{}
+		required = []string{"t", "sequence", "signature"}
 	case "welcome":
 		out = &Welcome{}
 		required = []string{"t", "agentId", "serverTime", "offlineExitEnabled"}
-		optional = []string{"deviceSecret"}
 	case "sbom_collect":
 		out = &SBOMCollect{}
 		required = []string{"t", "reqId", "scopes"}
@@ -231,11 +300,6 @@ func DecodeDown(data []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if tag.T == "welcome" {
-		if raw, ok := fields["deviceSecret"]; ok && bytes.Equal(bytes.TrimSpace(raw), []byte(`""`)) {
-			return nil, errors.New("invalid deviceSecret")
-		}
-	}
 	if tag.T == "exit_approved" {
 		if _, err := strictObjectFields(fields["exitPermit"], []string{"agentId", "authId", "expiresAt", "nonce", "signature"}, nil); err != nil {
 			return nil, err
@@ -254,6 +318,8 @@ func DecodeDown(data []byte) (any, error) {
 		return nil, err
 	}
 	switch v := out.(type) {
+	case *AuditAck:
+		return *v, nil
 	case *Welcome:
 		return *v, nil
 	case *SBOMCollect:
@@ -272,21 +338,28 @@ func DecodeDown(data []byte) (any, error) {
 }
 func validateDown(frame any) error {
 	switch f := frame.(type) {
+	case *AuditAck:
+		if f.T != "audit_ack" || !validCursor(f.WalCursor) {
+			return errors.New("invalid audit_ack")
+		}
 	case *Welcome:
 		if !validID(f.AgentID) || f.ServerTime < 0 {
 			return errors.New("invalid welcome")
 		}
-		if f.DeviceSecret != "" {
-			b, err := base64.StdEncoding.DecodeString(f.DeviceSecret)
-			if err != nil || len(b) != 32 || base64.StdEncoding.EncodeToString(b) != f.DeviceSecret {
-				return errors.New("invalid deviceSecret")
-			}
-		}
 	case *SBOMCollect:
-		if !validID(f.ReqID) || len(f.Scopes) == 0 || len(f.Scopes) > 5 {
+		if !validID(f.ReqID) || len(f.Scopes) == 0 || len(f.Scopes) > 8 {
 			return errors.New("invalid sbom_collect")
 		}
-		allowed := map[string]bool{"os_pkg": true, "java_jar": true, "python_pip": true, "node_npm": true, "ports_procs": true}
+		allowed := map[string]bool{
+			"os_pkg":             true,
+			"middleware_runtime": true,
+			"java_jar":           true,
+			"python_pip":         true,
+			"node_npm":           true,
+			"web_frameworks":     true,
+			"os_config":          true,
+			"ports_procs":        true,
+		}
 		seen := map[string]bool{}
 		for _, s := range f.Scopes {
 			if !allowed[s] || seen[s] {
@@ -299,7 +372,8 @@ func validateDown(frame any) error {
 			return errors.New("invalid readonly_probe")
 		}
 		switch f.ProbeKey {
-		case "process_cmdlines", "service_version", "config_grep", "port_listen_check":
+		case "process_cmdlines", "service_version", "config_grep", "port_listen_check",
+			"software_inventory_search", "config_audit", "file_indicator_check":
 		default:
 			return errors.New("unknown probeKey")
 		}
@@ -356,9 +430,38 @@ func validateUp(frame any) error {
 			}
 		}
 		for _, a := range f.PendingAudits {
-			if !validID(a.EventID) || !auditKinds[a.EventType] || !signaturePattern.MatchString(a.Signature) || a.OccurredAt < 0 || !validDetail(a.Detail) {
+			if !validID(a.EventID) || !auditKinds[a.EventType] || !signaturePattern.MatchString(a.Signature) || a.OccurredAt < 0 || !validAuditDetail(a.Detail) {
 				return errors.New("invalid pending audit")
 			}
+		}
+		if f.AuthProof != nil {
+			if f.AuthProof.TS < 0 || !validID(f.AuthProof.Nonce) || !signaturePattern.MatchString(f.AuthProof.Sig) {
+				return errors.New("invalid hello authProof")
+			}
+		}
+		if f.SyncVersion == 2 {
+			if f.WalTip == nil || !validCursor(*f.WalTip) || len(f.PendingAudits) != 0 || f.AuthProof == nil {
+				return errors.New("invalid v2 hello")
+			}
+		} else if f.SyncVersion != 0 || f.WalTip != nil {
+			return errors.New("invalid hello sync version")
+		}
+	case AuditBatch:
+		if f.T != "audit_batch" || f.StartSequence < 1 ||
+			(f.StartSequence == 1) != (f.Previous == "") ||
+			(f.Previous != "" && !signaturePattern.MatchString(f.Previous)) ||
+			len(f.Events) < 1 || len(f.Events) > MaxAuditBatchEvents {
+			return errors.New("invalid audit_batch")
+		}
+		for _, event := range f.Events {
+			if !validID(event.EventID) || !auditKinds[event.EventType] || event.OccurredAt < 0 ||
+				!validAuditDetail(event.Detail) || !signaturePattern.MatchString(event.Signature) {
+				return errors.New("invalid audit batch event")
+			}
+		}
+		encoded, err := json.Marshal(f)
+		if err != nil || len(encoded) > MaxAuditBatchBytes {
+			return errors.New("audit batch exceeds byte limit")
 		}
 	case HB:
 		if f.T != "hb" || !f.GuardAlive || math.IsNaN(f.CPUPct) || math.IsInf(f.CPUPct, 0) || f.CPUPct < 0 || f.CPUPct > 100 || math.IsNaN(f.MemMB) || math.IsInf(f.MemMB, 0) || f.MemMB < 0 || f.TS < 0 {

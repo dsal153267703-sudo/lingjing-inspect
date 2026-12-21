@@ -3,10 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -35,7 +40,7 @@ type agent struct {
 	secret     []byte
 	authorized atomic.Bool
 	guardAlive atomic.Bool
-	offline    *exitauth.OfflineVerifier
+	guardLost  atomic.Bool
 	client     *transport.Client
 	cancel     context.CancelFunc
 	mu         sync.Mutex
@@ -53,6 +58,8 @@ func main() {
 	configPath := flag.String("config", "", "path to encrypted agent configuration")
 	keyPath := flag.String("key", "", "path to its separate local encryption key")
 	enroll := flag.Bool("enroll-stdin", false, "create initial encrypted configuration from local stdin JSON")
+	inspectInstallPaths := flag.Bool("inspect-install-paths", false, "print non-secret installation paths (elevated local operator only)")
+	inspectAgentUID := flag.Uint("inspect-agent-uid", 0, "expected dedicated Linux Agent UID for root-only path inspection")
 	flag.Parse()
 	if *configPath == "" || *keyPath == "" {
 		log.Fatal("--config and --key are required")
@@ -67,9 +74,40 @@ func main() {
 		}
 		return
 	}
-	cfg, err := config.LoadEncrypted(*configPath, *keyPath)
+	if !*inspectInstallPaths && *inspectAgentUID != 0 {
+		log.Fatal("--inspect-agent-uid requires --inspect-install-paths")
+	}
+	var cfg config.Config
+	var err error
+	if *inspectInstallPaths && runtime.GOOS == "linux" && *inspectAgentUID != 0 {
+		if *inspectAgentUID > 1<<32-1 {
+			log.Fatal("invalid dedicated Agent UID")
+		}
+		cfg, err = config.LoadEncryptedForGuard(*configPath, *keyPath, uint32(*inspectAgentUID))
+	} else {
+		cfg, err = config.LoadEncrypted(*configPath, *keyPath)
+	}
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *inspectInstallPaths {
+		if !canInspectInstallPaths() {
+			log.Fatal("installation path inspection requires Linux root or elevated Windows operator")
+		}
+		control := cfg.ControlIPC
+		if control == "" || control == "/run/sentinel-agent/control.sock" {
+			control = ipc.DefaultAddress()
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(struct {
+			DesktopUID uint32 `json:"desktopUid"`
+			ControlIPC string `json:"controlIpc"`
+			AuditPath  string `json:"auditPath"`
+			GuardIPC   string `json:"guardIpc"`
+			CAPath     string `json:"caPath"`
+		}{cfg.DesktopUID, control, cfg.AuditPath, cfg.GuardIPC, cfg.CAPath}); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	secret, err := cfg.Secret()
 	if err != nil {
@@ -111,6 +149,16 @@ func readEnrollment(reader io.Reader) (config.Config, error) {
 func (a *agent) auditStop(kind protection.StopKind, detail string) {
 	observed := time.Now()
 	fields := map[string]any{"source": "agent", "action": detail, "eventType": string(kind)}
+	if kind == protection.UnexpectedStop {
+		fields["offlineReason"] = "收到未授权终止指令 (" + detail + ")"
+	} else if kind == protection.HostShutdown {
+		fields["offlineReason"] = "宿主机正常关机或重启"
+		if bootID, err := currentBootID(); err == nil {
+			fields["bootId"] = bootID
+		}
+	} else if kind == protection.AuthorizedStop {
+		fields["offlineReason"] = "已获得管理员授权退出"
+	}
 	event, err := a.log.Append(string(kind), fields, observed)
 	if err != nil {
 		log.Printf("failed to record stop event: %v", err)
@@ -145,15 +193,14 @@ func (a *agent) run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.cancel = cancel
-	offline, err := exitauth.NewOfflineVerifier(a.cfg.AgentID, a.secret, a.log)
+	a.pending = make(map[string]pendingExit)
+	rootCAs, err := a.cfg.RootCAs()
 	if err != nil {
 		return err
 	}
-	a.offline = offline
-	a.pending = make(map[string]pendingExit)
 	a.client = &transport.Client{
-		URL: a.cfg.ManagerURL, Token: a.cfg.Token, CertPin: a.cfg.CertPin, ExpectedDeviceSecret: a.secret,
-		Hello: a.hello, Handle: a.handle,
+		URL: a.cfg.ManagerURL, Token: a.cfg.Token, CertPin: a.cfg.CertPin, RootCAs: rootCAs,
+		Hello: a.hello, AuditSnapshot: a.auditSnapshot, Handle: a.handle,
 		GuardAlive: a.guardAlive.Load,
 		OnError:    func(err error) { log.Printf("manager connection unavailable: %v", redact(err)) },
 	}
@@ -163,6 +210,10 @@ func (a *agent) run(ctx context.Context) error {
 	go a.pulseGuard(ctx)
 	address := a.cfg.ControlIPC
 	if address == "" {
+		address = ipc.DefaultAddress()
+	} else if runtime.GOOS == "linux" && address == "/run/sentinel-agent/control.sock" {
+		// Migrate only the legacy default. A non-root Agent must not regain
+		// write access to the shared parent containing the Guard socket.
 		address = ipc.DefaultAddress()
 	}
 	if runtime.GOOS == "linux" {
@@ -189,7 +240,14 @@ func (a *agent) run(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}()
-	return a.client.Run(ctx)
+	err = a.client.Run(ctx)
+	if err != nil {
+		return err
+	}
+	if a.guardLost.Load() && !a.authorized.Load() {
+		return errors.New("local guard heartbeat lost; exiting for service restart")
+	}
+	return nil
 }
 
 // A handshake or TLS error may include the URL query containing a token. Never
@@ -199,13 +257,14 @@ func redact(error) error {
 }
 
 func (a *agent) hello() (protocol.Hello, error) {
-	pending, err := a.log.Pending(1024)
+	snapshot, err := a.log.Snapshot()
 	if err != nil {
 		return protocol.Hello{}, err
 	}
-	audits := make([]protocol.PendingAudit, 0, len(pending))
-	for _, event := range pending {
-		audits = append(audits, protocol.PendingAudit{EventID: event.EventID, EventType: event.EventType, OccurredAt: event.OccurredAt, Detail: event.Detail, Signature: event.Signature})
+	defer snapshot.Close()
+	audits, tip, err := pendingForHello(snapshot)
+	if err != nil {
+		return protocol.Hello{}, err
 	}
 	host, err := os.Hostname()
 	if err != nil {
@@ -248,7 +307,105 @@ func (a *agent) hello() (protocol.Hello, error) {
 	if runtime.GOOS == "linux" && strings.Contains(strings.ToLower(distro), "kylin") {
 		osType = "kylinos"
 	}
-	return protocol.Hello{T: "hello", AgentID: a.cfg.AgentID, Hostname: host, OSType: osType, OSDistro: distro, OSArch: runtime.GOARCH, IPAddrs: addresses, AgentVersion: a.cfg.Version, GuardEnabled: a.guardAlive.Load(), BootID: currentBootID(a.cfg.BootID), PendingAudits: audits}, nil
+	bootID, err := currentBootID()
+	if err != nil {
+		return protocol.Hello{}, fmt.Errorf("real host boot identifier unavailable: %w", err)
+	}
+	var proof *protocol.HelloAuthProof
+	if len(a.secret) == 32 {
+		var rawNonce [16]byte
+		if _, err := rand.Read(rawNonce[:]); err == nil {
+			ts := time.Now().UnixMilli()
+			nonce := hex.EncodeToString(rawNonce[:])
+			mac := hmac.New(sha256.New, a.secret)
+			if tip == nil {
+				fmt.Fprintf(mac, "SENTINEL-HELLO-v1|%s|%s|%d|%s", a.cfg.AgentID, bootID, ts, nonce)
+			} else {
+				fmt.Fprintf(mac, "SENTINEL-HELLO-v2|%s|%s|%d|%s|%d|%s", a.cfg.AgentID, bootID, ts, nonce, tip.Sequence, tip.Signature)
+			}
+			proof = &protocol.HelloAuthProof{TS: ts, Nonce: nonce, Sig: hex.EncodeToString(mac.Sum(nil))}
+		}
+	}
+	frame := protocol.Hello{T: "hello", AgentID: a.cfg.AgentID, Hostname: host, OSType: osType, OSDistro: distro, OSArch: runtime.GOARCH, IPAddrs: addresses, AgentVersion: a.cfg.Version, GuardEnabled: a.guardAlive.Load(), BootID: bootID, PendingAudits: audits, AuthProof: proof}
+	if tip != nil {
+		frame.SyncVersion = 2
+		frame.WalTip = tip
+	}
+	return frame, nil
+}
+
+type helloAuditSnapshot interface {
+	Count() int
+	Signature() string
+	Batch(after, maxEvents, maxBytes int) ([]auditlog.Event, error)
+}
+
+func pendingForHello(snapshot helloAuditSnapshot) ([]protocol.PendingAudit, *protocol.WalCursor, error) {
+	var tip *protocol.WalCursor
+	audits := make([]protocol.PendingAudit, 0, min(snapshot.Count(), 1024))
+	if snapshot.Count() <= 1024 {
+		bytesUsed := 0
+		for after := 0; after < snapshot.Count(); {
+			remaining := 7<<20 - bytesUsed
+			if remaining <= 0 {
+				break
+			}
+			batch, err := snapshot.Batch(after, min(256, snapshot.Count()-after), remaining)
+			if err != nil {
+				if strings.Contains(err.Error(), "single audit event exceeds batch budget") {
+					break
+				}
+				return nil, nil, err
+			}
+			for _, event := range batch {
+				encoded, err := json.Marshal(event)
+				if err != nil {
+					return nil, nil, err
+				}
+				bytesUsed += len(encoded) + 1
+				audits = append(audits, protocol.PendingAudit{
+					EventID: event.EventID, EventType: event.EventType, OccurredAt: event.OccurredAt,
+					Detail: event.Detail, Signature: event.Signature,
+				})
+			}
+			after += len(batch)
+		}
+	}
+	if len(audits) != snapshot.Count() {
+		// Never truncate a v1 hello. A v2 handshake replays every verified
+		// event from the manager's durable acknowledgement cursor instead.
+		tip = &protocol.WalCursor{Sequence: snapshot.Count(), Signature: snapshot.Signature()}
+		audits = []protocol.PendingAudit{}
+	}
+	return audits, tip, nil
+}
+
+type agentAuditSnapshot struct{ snapshot *auditlog.Snapshot }
+
+func (s *agentAuditSnapshot) Count() int        { return s.snapshot.Count() }
+func (s *agentAuditSnapshot) Signature() string { return s.snapshot.Signature() }
+func (s *agentAuditSnapshot) Close() error      { return s.snapshot.Close() }
+func (s *agentAuditSnapshot) Batch(after, maxEvents, maxBytes int) ([]protocol.PendingAudit, error) {
+	all, err := s.snapshot.Batch(after, maxEvents, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	events := make([]protocol.PendingAudit, 0, len(all))
+	for _, event := range all {
+		events = append(events, protocol.PendingAudit{
+			EventID: event.EventID, EventType: event.EventType, OccurredAt: event.OccurredAt,
+			Detail: event.Detail, Signature: event.Signature,
+		})
+	}
+	return events, nil
+}
+
+func (a *agent) auditSnapshot() (transport.AuditSnapshot, error) {
+	snapshot, err := a.log.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return &agentAuditSnapshot{snapshot: snapshot}, nil
 }
 
 func (a *agent) handle(ctx context.Context, frame any) ([]any, error) {
@@ -292,9 +449,14 @@ func (a *agent) handle(ctx context.Context, frame any) ([]any, error) {
 		}
 		return streamFrames(request.ReqID, data, false)
 	case protocol.SBOMCollect:
-		components, err := collector.Collect(ctx, request.Scopes)
+		collectCtx, cancel := context.WithTimeout(ctx, 115*time.Second)
+		defer cancel()
+		components, err := collector.Collect(collectCtx, request.Scopes)
 		if err != nil {
 			return []any{protocol.Result{T: "result", ReqID: request.ReqID, OK: false, Error: boundError(err)}}, nil
+		}
+		if components == nil {
+			components = []collector.Component{}
 		}
 		data, err := json.Marshal(components)
 		if err != nil {

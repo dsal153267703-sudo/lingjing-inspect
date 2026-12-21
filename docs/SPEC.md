@@ -2,8 +2,6 @@
 
 > **设计来源**：深度学习并剥离提炼 `zgsfsec/Full-Chain-Sentinel-System`（v2.3.7）的工程架构、语言选型、反连传输、AI 结构化调度、定时与 IM 机制，**完全剔除所有渗透测试、漏洞利用、MITM/Fuzz、红队隧道、公网测绘与 Kali Docker 依赖**，从零独立设计、构建专用于需求图的 **“AI 安全排查全流程闭环 + 跨平台受控检查端”** 平台。
 
-![需求原文参考](C:/Users/ASUS/.gemini/antigravity/brain/8f102501-b634-456b-b53f-6e346a3d93cd/.user_uploaded/media_1796348822658_a7694762.jpg)
-
 ---
 
 ## 0. 从原仓库提炼的架构基因与独立研发设计原则

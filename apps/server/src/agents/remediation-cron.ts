@@ -1,17 +1,22 @@
 /** Hourly remediation SLA tracking and evidence-gated read-only retesting. */
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentRequestResult, ProbeKey } from "../endpoint/agent-gateway.js";
+import { ALL_PROBE_KEYS } from "../endpoint/agent-protocol.js";
 import { scheduleCron } from "../im/cron.js";
 import type { createInspectionStore, InspectionResult, RemediationTask } from "../inspection-store.js";
 import type { createInventoryStore, SystemOwner } from "../inventory-store.js";
+import { collectAllPages } from "../lib/pagination.js";
+import { stripUnsafeControls as stripUnsafeTextControls } from "../lib/text-sanitize.js";
 import { approvedProbeParams } from "./dispatch-service.js";
+import { computeRemediationProgress } from "./export-shared.js";
 
 type Inspection = ReturnType<typeof createInspectionStore>;
 type Inventory = ReturnType<typeof createInventoryStore>;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const HOURLY = "0 * * * *";
-const PROBE_KEYS = new Set(["process_cmdlines", "service_version", "config_grep", "port_listen_check"]);
+const PROBE_KEYS = new Set<string>(ALL_PROBE_KEYS);
+const FULL_DISK_PROBES = new Set<string>(["file_indicator_check", "config_audit", "software_inventory_search"]);
 const SEVERITIES = new Set(["critical", "high", "medium", "low"]);
 type ProbeScalar = string | number | boolean | null;
 
@@ -19,6 +24,8 @@ export interface RemediationNotice {
 	task: RemediationTask;
 	kind: "due_soon" | "overdue";
 	recipients: SystemOwner[];
+	/** Recheck an operator-initiated scan after each asynchronous IM boundary. */
+	assertCanContinue?: () => void;
 }
 export interface RemediationGateway {
 	online(agentId: string): boolean;
@@ -44,18 +51,14 @@ export interface RemediationProgress {
 	byDepartment: Record<string, { total: number; closed: number; onTime: number; overdue: number }>;
 }
 
-function allRows<T>(read: (offset: number) => T[]): T[] {
-	const rows: T[] = [];
-	for (let offset = 0; ; offset += 200) {
-		const page = read(offset);
-		rows.push(...page);
-		if (page.length < 200) return rows;
-	}
-}
+const allRows = collectAllPages;
 function validReason(value: string, max: number): string {
 	const clean = value.trim();
 	if (!clean || clean.length > max) throw new Error("Invalid remediation explanation");
 	return clean;
+}
+function stripUnsafeControls(text: string): string {
+	return stripUnsafeTextControls(text, true);
 }
 function isProbeKey(value: string | null): value is ProbeKey {
 	return value !== null && PROBE_KEYS.has(value);
@@ -159,49 +162,30 @@ export class RemediationService {
 	}
 	progress(now = Date.now(), campaignId?: string): RemediationProgress {
 		if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid progress time");
-		const result: RemediationProgress = {
-			total: 0,
-			closed: 0,
-			onTime: 0,
-			overdue: 0,
-			onTimeRate: 0,
-			overdueRate: 0,
-			byDepartment: {},
-		};
-		for (const task of this.#tasks(campaignId)) {
-			const department = this.#inventory.getSystem(task.system_id)?.department ?? "未分类";
-			const group = result.byDepartment[department] ?? { total: 0, closed: 0, onTime: 0, overdue: 0 };
-			result.byDepartment[department] = group;
-			result.total++;
-			group.total++;
-			if (task.status === "verified_closed") {
-				result.closed++;
-				group.closed++;
-			}
-			if (task.status === "verified_closed" && task.closed_at !== null && task.closed_at <= task.due_at) {
-				result.onTime++;
-				group.onTime++;
-			}
-			if (task.status !== "verified_closed" && task.status !== "accepted_risk" && task.due_at < now) {
-				result.overdue++;
-				group.overdue++;
-			}
-		}
-		result.onTimeRate = result.total ? result.onTime / result.total : 0;
-		result.overdueRate = result.total ? result.overdue / result.total : 0;
-		return result;
+		return computeRemediationProgress(this.#tasks(campaignId), this.#inventory, now);
 	}
 
 	/** A queued or delivered reminder is throttled to one per 24h; exceptions never receive machine reminders. */
-	async scan(now = Date.now()): Promise<{ dueSoon: number; overdue: number; queued: number }> {
+	async scan(
+		now = Date.now(),
+		allowedSystemIds?: ReadonlySet<string> | null,
+		allowedCampaignIds?: ReadonlySet<string> | null,
+		fullRetestSystemIds?: ReadonlySet<string> | null,
+		assertCanContinue?: (taskId: string, agentId?: string) => void,
+		canUseAgent?: (agentId: string) => boolean,
+	): Promise<{ dueSoon: number; overdue: number; queued: number }> {
 		if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid SLA scan time");
 		const summary = { dueSoon: 0, overdue: 0, queued: 0 };
 		for (const current of this.#tasks()) {
+			if (allowedSystemIds && !allowedSystemIds.has(current.system_id)) continue;
+			if (allowedCampaignIds && !allowedCampaignIds.has(current.campaign_id)) continue;
+			assertCanContinue?.(current.id);
 			if (current.status === "pending_verify") {
+				if (fullRetestSystemIds && !fullRetestSystemIds.has(current.system_id)) continue;
 				const last = allRows((offset) => this.#inspection.listRemediationLogs(current.id, { limit: 200, offset })).at(
 					-1,
 				);
-				if (!last || now - last.created_at >= HOUR_MS) await this.retest(current.id);
+				if (!last || now - last.created_at >= HOUR_MS) await this.retest(current.id, assertCanContinue, canUseAgent);
 				continue;
 			}
 			if (!["open", "in_progress", "overdue"].includes(current.status)) continue;
@@ -231,12 +215,19 @@ export class RemediationService {
 			}
 			let delivery: { queued: boolean; errors?: string[] };
 			let notified = false;
+			assertCanContinue?.(task.id);
 			try {
-				delivery = await this.#options.notify({ task, kind: late ? "overdue" : "due_soon", recipients });
+				delivery = await this.#options.notify({
+					task,
+					kind: late ? "overdue" : "due_soon",
+					recipients,
+					...(assertCanContinue ? { assertCanContinue: () => assertCanContinue(task.id) } : {}),
+				});
 				notified = true;
 			} catch (error) {
 				delivery = { queued: true, errors: [error instanceof Error ? error.message : "IM gateway unavailable"] };
 			}
+			assertCanContinue?.(task.id);
 			if (delivery.queued) summary.queued++;
 			this.#inspection.remediationTasks.update(task.id, {
 				remind_count: task.remind_count + (delivery.queued ? 0 : 1),
@@ -255,7 +246,13 @@ export class RemediationService {
 	}
 
 	/** Owner submissions never close a task; raw endpoint output remains unclassified evidence. */
-	async submitRemediation(taskId: string, ownerId: string, note: string): Promise<RemediationTask> {
+	async submitRemediation(
+		taskId: string,
+		ownerId: string,
+		note: string,
+		assertCanContinue?: (taskId: string, agentId?: string) => void,
+		canUseAgent?: (agentId: string) => boolean,
+	): Promise<RemediationTask> {
 		const task = this.#inspection.remediationTasks.get(taskId);
 		if (
 			!task ||
@@ -265,6 +262,7 @@ export class RemediationService {
 		)
 			throw new Error("Remediation is not assignable to this owner");
 		const clean = validReason(note, 8192);
+		assertCanContinue?.(task.id);
 		const updated = this.#inspection.remediationTasks.update(task.id, {
 			status: "pending_verify",
 			remediation_note: clean,
@@ -272,11 +270,16 @@ export class RemediationService {
 		});
 		if (!updated) throw new Error("Remediation task disappeared");
 		this.#log(task.id, ownerId, "submitted", "整改已提交，待只读复测及人工核验");
-		return this.retest(task.id);
+		return this.retest(task.id, assertCanContinue, canUseAgent);
 	}
-	async retest(taskId: string): Promise<RemediationTask> {
+	async retest(
+		taskId: string,
+		assertCanContinue?: (taskId: string, agentId?: string) => void,
+		canUseAgent?: (agentId: string) => boolean,
+	): Promise<RemediationTask> {
 		const task = this.#inspection.remediationTasks.get(taskId);
 		if (!task || task.status !== "pending_verify") throw new Error("Remediation is not pending verification");
+		assertCanContinue?.(task.id);
 		const result = this.#inspection.results.get(task.result_id);
 		const item = result ? this.#inspection.checklistItems.get(result.checklist_item_id) : undefined;
 		const gateway = this.#options.gateway;
@@ -291,25 +294,30 @@ export class RemediationService {
 		}
 		const dispatch = this.#inspection.dispatches.get(result.dispatch_id);
 		const linked = allRows((offset) => this.#inventory.listAssets(task.system_id, { limit: 200, offset }));
-		const agentId = [dispatch?.agent_id, ...linked.map((asset) => asset.agentId)].find(
-			(id): id is string => typeof id === "string" && !!gateway?.online(id),
+		const linkedAgentIds = linked.map((asset) => asset.agentId).filter((id): id is string => typeof id === "string");
+		const preferredAgent = dispatch?.agent_id && linkedAgentIds.includes(dispatch.agent_id) ? dispatch.agent_id : null;
+		const agentId = [preferredAgent, ...linkedAgentIds].find(
+			(id): id is string => typeof id === "string" && !!gateway?.online(id) && (!canUseAgent || canUseAgent(id)),
 		);
 		if (!gateway || !agentId) {
-			this.#log(task.id, "agent", "retest_unavailable", "检查端未在线，保持待核验状态");
+			this.#log(task.id, "agent", "retest_unavailable", "检查端未在线或无权对该整机终端发起复测，保持待核验状态");
 			return task;
 		}
+		assertCanContinue?.(task.id, agentId);
 		let probe: AgentRequestResult;
 		try {
-			probe = await gateway.executeReadOnly(agentId, item.probe_key, params, 30_000);
+			const probeTimeoutMs = FULL_DISK_PROBES.has(item.probe_key) ? 90_000 : 30_000;
+			probe = await gateway.executeReadOnly(agentId, item.probe_key, params, probeTimeoutMs);
 		} catch (error) {
 			probe = { ok: false, error: error instanceof Error ? error.message : "Read-only probe failed" };
 		}
+		assertCanContinue?.(task.id, agentId);
 		if (!probe.ok) {
-			this.#log(task.id, "agent", "retest_failed", probe.error);
+			this.#log(task.id, "agent", "retest_failed", stripUnsafeControls(probe.error).slice(0, 2048));
 			return task;
 		}
 		const digest = createHash("sha256").update(probe.data).digest("hex");
-		const excerpt = probe.data.toString("utf8", 0, Math.min(probe.data.length, 4096));
+		const excerpt = stripUnsafeControls(probe.data.toString("utf8", 0, Math.min(probe.data.length, 4096)));
 		this.#log(
 			task.id,
 			"agent",

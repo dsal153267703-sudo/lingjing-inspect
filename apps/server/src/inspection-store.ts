@@ -24,6 +24,7 @@ export interface InspectionNotice {
 	extracted_json: string;
 	parse_status: string;
 	parse_error: string | null;
+	created_by?: string;
 	created_at: number;
 	updated_at: number;
 }
@@ -261,7 +262,7 @@ export function createInspectionStore(db: DatabaseSync) {
 		["id", "category", "title", "description", "probe_key", "tags", "created_at", "updated_at"],
 		"created_at",
 	);
-	const notices = makeCrud<InspectionNotice>(
+	const rawNotices = makeCrud<InspectionNotice & { created_by: string }>(
 		db,
 		"inspection_notices",
 		[
@@ -275,11 +276,29 @@ export function createInspectionStore(db: DatabaseSync) {
 			"extracted_json",
 			"parse_status",
 			"parse_error",
+			"created_by",
 			"created_at",
 			"updated_at",
 		],
 		"created_at",
 	);
+	const notices: Crud<InspectionNotice> = {
+		create(value) {
+			return rawNotices.create({ ...value, created_by: value.created_by ?? "" });
+		},
+		get(id) {
+			return rawNotices.get(id);
+		},
+		list(page) {
+			return rawNotices.list(page);
+		},
+		update(id, changes) {
+			return rawNotices.update(id, changes);
+		},
+		delete(id) {
+			return rawNotices.delete(id);
+		},
+	};
 	const campaigns = makeCrud<InspectionCampaign>(
 		db,
 		"inspection_campaigns",

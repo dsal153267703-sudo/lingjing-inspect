@@ -9,21 +9,27 @@ import (
 )
 
 func TestLogindShutdownSignalClassification(t *testing.T) {
-	valid := &dbus.Signal{Name: "org.freedesktop.login1.Manager.PrepareForShutdown", Path: dbus.ObjectPath("/org/freedesktop/login1"), Body: []interface{}{true}}
-	if !isShutdownSignal(valid) {
+	const logindOwner = ":1.42"
+	valid := &dbus.Signal{Sender: logindOwner, Name: "org.freedesktop.login1.Manager.PrepareForShutdown", Path: dbus.ObjectPath("/org/freedesktop/login1"), Body: []interface{}{true}}
+	if !isShutdownSignal(valid, logindOwner) {
 		t.Fatal("active logind shutdown missed")
 	}
 	for _, event := range []*dbus.Signal{
 		nil,
-		{Name: valid.Name, Path: valid.Path, Body: []interface{}{false}},
-		{Name: "org.freedesktop.login1.Manager.PrepareForSleep", Path: valid.Path, Body: []interface{}{true}},
-		{Name: valid.Name, Path: dbus.ObjectPath("/wrong"), Body: []interface{}{true}},
-		{Name: valid.Name, Path: valid.Path, Body: []interface{}{}},
-		{Name: valid.Name, Path: valid.Path, Body: []interface{}{1}},
+		{Sender: ":1.99", Name: valid.Name, Path: valid.Path, Body: []interface{}{true}},
+		{Sender: "", Name: valid.Name, Path: valid.Path, Body: []interface{}{true}},
+		{Sender: logindOwner, Name: valid.Name, Path: valid.Path, Body: []interface{}{false}},
+		{Sender: logindOwner, Name: "org.freedesktop.login1.Manager.PrepareForSleep", Path: valid.Path, Body: []interface{}{true}},
+		{Sender: logindOwner, Name: valid.Name, Path: dbus.ObjectPath("/wrong"), Body: []interface{}{true}},
+		{Sender: logindOwner, Name: valid.Name, Path: valid.Path, Body: []interface{}{}},
+		{Sender: logindOwner, Name: valid.Name, Path: valid.Path, Body: []interface{}{1}},
 	} {
-		if isShutdownSignal(event) {
+		if isShutdownSignal(event, logindOwner) {
 			t.Fatalf("incorrect shutdown event: %#v", event)
 		}
+	}
+	if isShutdownSignal(valid, "") || isShutdownSignal(valid, ":1.99") {
+		t.Fatal("shutdown accepted without the current logind owner")
 	}
 }
 

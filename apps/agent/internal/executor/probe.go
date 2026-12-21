@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -15,15 +14,19 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"sentinel-inspect/agent/internal/diskscan"
+	"sentinel-inspect/agent/internal/procutil"
 )
 
-var sensitiveProbeLine = regexp.MustCompile(`(?i)(password|passwd|token|secret|credential|private.?key|api.?key)`)
+var sensitiveProbeLine = regexp.MustCompile(`(?i)(password|passwd|token|secret|credential|private.?key|api.?key|access.?key|encryption.?key|requirepass|masterauth|authorization|bearer\s+[a-z0-9._-]{8,}|jaas|://[^/\s:@]{1,64}:[^/\s@]{1,128}@|(?:^|[\s._-])(pwd|auth_?key)\s*[:=])`)
 
-var linuxServiceVersions = map[string]command{
-	"os":      {"/usr/bin/uname", []string{"-srmo"}},
-	"nginx":   {"/usr/sbin/nginx", []string{"-v"}},
-	"openssh": {"/usr/sbin/sshd", []string{"-V"}},
-	"apache2": {"/usr/sbin/apache2", []string{"-v"}},
+var linuxConfigFiles = map[string]string{
+	"os-release":   "/etc/os-release",
+	"proc-version": "/proc/version",
+	"sshd-config":  "/etc/ssh/sshd_config",
+	"nginx-conf":   "/etc/nginx/nginx.conf",
+	"sysctl-conf":  "/etc/sysctl.conf",
 }
 
 func onlyProbeParams(params map[string]any, allowed ...string) bool {
@@ -57,12 +60,24 @@ func probePort(value any) (int, bool) {
 	}
 }
 
-// AllowedProbe independently enforces the wire's four keys and a per-key
+// AllowedProbe independently enforces the wire's seven read-only keys and a per-key
 // parameter allowlist. It is safe to call without the protocol decoder.
 func AllowedProbe(key string, params map[string]any) bool {
 	switch key {
 	case "process_cmdlines":
-		return onlyProbeParams(params)
+		if !onlyProbeParams(params, "filter") {
+			return false
+		}
+		if raw, present := params["filter"]; present {
+			pattern, ok := raw.(string)
+			if !ok || len(pattern) == 0 || len(pattern) > 128 {
+				return false
+			}
+			if _, err := regexp.Compile(pattern); err != nil {
+				return false
+			}
+		}
+		return true
 	case "service_version":
 		if !onlyProbeParams(params, "service") {
 			return false
@@ -71,11 +86,7 @@ func AllowedProbe(key string, params map[string]any) bool {
 		if !ok {
 			return false
 		}
-		if runtime.GOOS == "windows" {
-			return service == "os"
-		}
-		_, ok = linuxServiceVersions[service]
-		return ok
+		return AllowedServiceAliases[service]
 	case "config_grep":
 		if !onlyProbeParams(params, "config", "pattern") {
 			return false
@@ -89,19 +100,82 @@ func AllowedProbe(key string, params map[string]any) bool {
 			return false
 		}
 		if runtime.GOOS == "windows" {
-			return alias == "os-version"
+			return alias == "os-version" || alias == "iis-version" || alias == "nginx-conf" || alias == "sshd-config"
 		}
-		return alias == "os-release" || alias == "proc-version"
+		_, ok := linuxConfigFiles[alias]
+		return ok
 	case "port_listen_check":
-		if !onlyProbeParams(params, "port") {
+		if !onlyProbeParams(params, "port", "publicOnly") {
 			return false
 		}
-		value, present := params["port"]
-		if !present {
-			return true
+		if value, present := params["port"]; present {
+			if _, ok := probePort(value); !ok {
+				return false
+			}
 		}
-		_, ok := probePort(value)
-		return ok
+		if pub, present := params["publicOnly"]; present {
+			if _, ok := pub.(bool); !ok {
+				return false
+			}
+		}
+		return true
+	case "software_inventory_search":
+		if !onlyProbeParams(params, "query", "includeKb") {
+			return false
+		}
+		query, ok := params["query"].(string)
+		if !ok || len(strings.TrimSpace(query)) == 0 || len(query) > 256 {
+			return false
+		}
+		if kb, present := params["includeKb"]; present {
+			if _, ok := kb.(bool); !ok {
+				return false
+			}
+		}
+		return true
+	case "config_audit":
+		if !onlyProbeParams(params, "target", "pattern", "expect") {
+			return false
+		}
+		target, tOK := params["target"].(string)
+		pattern, pOK := params["pattern"].(string)
+		if !tOK || !pOK || !isValidConfigTarget(target) || len(pattern) == 0 || len(pattern) > 128 {
+			return false
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			return false
+		}
+		if exp, present := params["expect"]; present {
+			s, ok := exp.(string)
+			if !ok || (s != "must_match" && s != "must_not_match" && s != "report_only") {
+				return false
+			}
+		}
+		return true
+	case "file_indicator_check":
+		if !onlyProbeParams(params, "root", "filename", "contentPattern", "maxDepth") {
+			return false
+		}
+		root, rOK := params["root"].(string)
+		filename, fOK := params["filename"].(string)
+		if !rOK || !fOK || !allowedRootKeys[root] || !isValidFilenameGlob(filename) {
+			return false
+		}
+		if cp, present := params["contentPattern"]; present {
+			s, ok := cp.(string)
+			if !ok || len(s) == 0 || len(s) > 128 {
+				return false
+			}
+			if _, err := regexp.Compile(s); err != nil {
+				return false
+			}
+		}
+		if md, present := params["maxDepth"]; present {
+			if _, ok := probeDepth(md); !ok {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}
@@ -118,39 +192,42 @@ func ExecuteProbe(ctx context.Context, key string, params map[string]any, timeou
 	}
 	switch key {
 	case "process_cmdlines":
+		var output []byte
+		var err error
 		if runtime.GOOS == "windows" {
-			root := os.Getenv("SystemRoot")
-			if root == "" || !filepath.IsAbs(root) {
-				return nil, errors.New("Windows system directory unavailable")
-			}
-			binary := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-			output, err := runFixedProbe(ctx, timeoutMS, binary, "-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress")
-			if err != nil {
-				return nil, err
-			}
-			return redactProbeLines(output), nil
+			probeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+			defer cancel()
+			output, err = listWindowsProcesses(probeCtx)
+		} else {
+			output, err = runFixedProbe(ctx, timeoutMS, "/usr/bin/ps", "-eo", "pid=,args=")
 		}
-		output, err := runFixedProbe(ctx, timeoutMS, "/usr/bin/ps", "-eo", "pid=,args=")
 		if err != nil {
 			return nil, err
+		}
+		if rawFilter, ok := params["filter"].(string); ok && rawFilter != "" {
+			return matchingProbeLines(output, regexp.MustCompile(rawFilter)), nil
 		}
 		return redactProbeLines(output), nil
 	case "service_version":
 		alias := params["service"].(string)
-		if runtime.GOOS == "windows" {
-			return Execute(ctx, "readonly_cmd", "os-version", timeoutMS)
-		}
-		spec := linuxServiceVersions[alias]
-		return runFixedProbe(ctx, timeoutMS, spec.executable, spec.args...)
+		return executeServiceVersionProbe(ctx, alias, timeoutMS)
 	case "config_grep":
 		alias := params["config"].(string)
 		pattern := regexp.MustCompile(params["pattern"].(string))
 		var content []byte
 		var err error
 		if runtime.GOOS == "windows" {
-			content, err = Execute(ctx, "readonly_cmd", "os-version", timeoutMS)
+			if alias == "iis-version" {
+				content, err = executeServiceVersionProbe(ctx, "iis", timeoutMS)
+			} else if alias == "os-version" {
+				content, err = Execute(ctx, "readonly_cmd", "os-version", timeoutMS)
+			} else {
+				content, err = readConfigByFullDiskAlias(ctx, alias)
+			}
+		} else if alias == "nginx-conf" || alias == "sshd-config" {
+			content, err = readConfigByFullDiskAlias(ctx, alias)
 		} else {
-			content, err = readBoundedFile(ctx, linuxFiles[alias])
+			content, err = readSafeConfigContent(linuxConfigFiles[alias], MaxOutput)
 		}
 		if err != nil {
 			return nil, err
@@ -162,19 +239,102 @@ func ExecuteProbe(ctx context.Context, key string, params map[string]any, timeou
 			return nil, err
 		}
 		port, hasPort := probePort(params["port"])
-		if !hasPort {
-			return output, nil
+		publicOnly, _ := params["publicOnly"].(bool)
+		if hasPort {
+			output = listeningPortLines(output, port)
 		}
-		return listeningPortLines(output, port), nil
+		if publicOnly {
+			var pubOut bytes.Buffer
+			for _, line := range bytes.Split(output, []byte{'\n'}) {
+				if isPublicBindLine(string(line), runtime.GOOS) {
+					pubOut.Write(line)
+					pubOut.WriteByte('\n')
+				}
+			}
+			return pubOut.Bytes(), nil
+		}
+		return output, nil
+	case "software_inventory_search":
+		query := params["query"].(string)
+		includeKB, _ := params["includeKb"].(bool)
+		invSearchMu.RLock()
+		fn := invSearchFn
+		invSearchMu.RUnlock()
+		if fn == nil {
+			return nil, errors.New("inventory search collector not initialized")
+		}
+		searchCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+		defer cancel()
+		return fn(searchCtx, query, includeKB)
+	case "config_audit":
+		auditCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+		defer cancel()
+		return executeConfigAuditProbe(auditCtx, params)
+	case "file_indicator_check":
+		indCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+		defer cancel()
+		return executeFileIndicatorProbe(indCtx, params)
 	default:
 		return nil, errors.New("unapproved read-only probe")
 	}
+}
+
+func readConfigByFullDiskAlias(ctx context.Context, alias string) ([]byte, error) {
+	want := ""
+	var defaults []string
+	switch alias {
+	case "nginx-conf":
+		want = "nginx.conf"
+		if runtime.GOOS != "windows" {
+			defaults = []string{"/etc/nginx/nginx.conf"}
+		}
+	case "sshd-config":
+		want = "sshd_config"
+		if runtime.GOOS != "windows" {
+			defaults = []string{"/etc/ssh/sshd_config"}
+		}
+	default:
+		return nil, errors.New("config file not found")
+	}
+	idx := diskscan.BuildHostIndex(ctx, discoverRunningAppDirs(ctx), 0)
+	seen := make(map[string]bool, 8)
+	var combined bytes.Buffer
+	appendFile := func(p string) {
+		cleaned := filepath.Clean(p)
+		if seen[cleaned] {
+			return
+		}
+		seen[cleaned] = true
+		raw, rErr := readSafeConfigContent(cleaned, 256<<10)
+		if rErr != nil {
+			return
+		}
+		if combined.Len()+len(raw)+len(cleaned)+16 > MaxOutput {
+			return
+		}
+		combined.WriteString("# file: ")
+		combined.WriteString(cleaned)
+		combined.WriteByte('\n')
+		combined.Write(raw)
+		combined.WriteByte('\n')
+	}
+	for _, p := range defaults {
+		appendFile(p)
+	}
+	for _, p := range idx.ConfigFilesByBase[want] {
+		appendFile(p)
+	}
+	if combined.Len() == 0 {
+		return nil, errors.New("config file not found on host")
+	}
+	return combined.Bytes(), nil
 }
 
 func runFixedProbe(ctx context.Context, timeoutMS int, binary string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
+	procutil.ConfigureSilent(cmd)
 	var stdout, stderr limitedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

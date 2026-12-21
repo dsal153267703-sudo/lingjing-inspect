@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -165,6 +165,69 @@ describe("private dual-channel IM", () => {
 		expect(sends.find((entry) => entry.path.includes("open-apis/im"))?.body.receive_id).toBe("ou_1");
 		expect(sends.find((entry) => entry.path.includes("corpconversation"))?.body.userid_list).toBe("dt_1");
 		expect(sends.find((entry) => entry.path.includes("cgi-bin/message"))?.body.touser).toBe("wc_1");
+	});
+
+	it("does not send later private messages or queue a bearer link after authorization is revoked during token retrieval", async () => {
+		const dir = dataDir();
+		let authRepliesSeen = 0;
+		let privateMessages = 0;
+		let releaseAuth = (): void => undefined;
+		const authGate = new Promise<void>((resolve) => {
+			releaseAuth = resolve;
+		});
+		let authReady = (): void => undefined;
+		const bothAuthRequests = new Promise<void>((resolve) => {
+			authReady = resolve;
+		});
+		const server = createServer(async (request, response) => {
+			if ((request.url ?? "").includes("gettoken")) {
+				authRepliesSeen += 1;
+				if (authRepliesSeen === 2) authReady();
+				await authGate;
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end(JSON.stringify({ errcode: 0, access_token: "fixture" }));
+				return;
+			}
+			privateMessages += 1;
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify({ errcode: 0 }));
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		if (!address || typeof address === "string") throw new Error("stub address unavailable");
+		const base = `http://127.0.0.1:${address.port}`;
+		saveImConfig(dir, {
+			webhooks: [],
+			apps: [
+				{ id: "d", channel: "dingtalk", enabled: true, apiBaseUrl: base, appId: "id", appSecret: "secret", agentId: 1 },
+				{
+					id: "w",
+					channel: "wecom",
+					enabled: true,
+					apiBaseUrl: base,
+					corpId: "corp",
+					corpSecret: "secret",
+					agentId: 2,
+				},
+			],
+		});
+		let authorized = true;
+		const sending = sendImNotification(
+			dir,
+			{ title: "排查", markdown: "仅授权后发送", actionUrl: "http://127.0.0.1:7777/fill/fixture" },
+			{ dingtalkUserId: "d_owner", wecomUserId: "w_owner" },
+			() => {
+				if (!authorized) throw new Error("authorization revoked");
+			},
+		);
+		await bothAuthRequests;
+		authorized = false;
+		releaseAuth();
+		await expect(sending).rejects.toThrow("authorization revoked");
+		expect(authRepliesSeen).toBe(2);
+		expect(privateMessages).toBe(0);
+		expect(existsSync(pendingImPath(dir))).toBe(false);
 	});
 
 	it("offline public webhook is not contacted and pending work is exported", async () => {

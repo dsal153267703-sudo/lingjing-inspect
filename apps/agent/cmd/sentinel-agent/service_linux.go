@@ -7,42 +7,27 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
+
+	"sentinel-inspect/agent/internal/bootid"
 )
 
 func platformRun(a *agent) error { return a.run(context.Background()) }
 
 func prepareControlDir(dir string, desktopUID uint32) error {
-	if !filepath.IsAbs(dir) {
-		return errors.New("control socket path must be absolute")
-	}
-	mode := os.FileMode(0700)
-	if desktopUID != 0 {
-		mode = 0755
-	}
-	if err := os.MkdirAll(dir, mode); err != nil {
-		return err
+	if os.Geteuid() == 0 || os.Getegid() == 0 || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return errors.New("control socket requires a dedicated non-root Agent UID/GID and canonical directory")
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
 	owner, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || owner.Uid != 0 {
-		return errors.New("control socket directory must be root-owned")
+	if !ok || !info.IsDir() || owner.Uid != uint32(os.Geteuid()) ||
+		owner.Gid != uint32(os.Getegid()) || info.Mode().Perm() != 0o710 {
+		return errors.New("control socket directory must be Agent-owned, group-traversable 0710")
 	}
-	if err := os.Chmod(dir, mode); err != nil {
-		return err
-	}
+	_ = desktopUID // IPC.Listen keeps the desktop peer UID check.
 	return nil
 }
-func currentBootID(fallback string) string {
-	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err == nil {
-		if boot := strings.TrimSpace(string(data)); boot != "" && len(boot) <= 160 {
-			return boot
-		}
-	}
-	return fallback
-}
+func currentBootID() (string, error) { return bootid.Current() }

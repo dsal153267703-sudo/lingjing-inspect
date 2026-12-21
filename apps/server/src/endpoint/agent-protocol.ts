@@ -1,24 +1,60 @@
 /** Endpoint-only WebSocket frames and bounded transport primitives. */
 import { isIP } from "node:net";
 import { z } from "zod";
+import { hasUnsafeControlChar, SAFE_ID_REGEX } from "../lib/text-sanitize.js";
 
 export const DEVICE_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const DEVICE_MAX_STREAM_BYTES = 256 * 1024 * 1024;
+export const AGENT_MAX_SBOM_STREAM_BYTES = 32 * 1024 * 1024;
+export const AGENT_MAX_PROBE_STREAM_BYTES = 2 * 1024 * 1024;
+export const AGENT_MAX_GLOBAL_STREAM_BYTES = 64 * 1024 * 1024;
 export const DEVICE_PUSH_CHUNK_BYTES = 512 * 1024;
+export const AGENT_AUDIT_BATCH_BYTES = 1 * 1024 * 1024;
+export const AGENT_AUDIT_BATCH_EVENTS = 256;
 
-const id = z
+const controlChars = /[\p{Cc}]/u;
+
+export const safeIdSchema = z.string().min(1).max(160).regex(SAFE_ID_REGEX);
+const id = safeIdSchema;
+const name = z
 	.string()
 	.min(1)
-	.max(160)
-	.regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/);
-const name = z.string().min(1).max(256);
-const description = z.string().min(1).max(2048);
+	.max(256)
+	.refine((value) => !controlChars.test(value), "Control characters are not allowed");
+const description = z
+	.string()
+	.min(1)
+	.max(2048)
+	.refine((value) => !hasUnsafeControlChar(value), "Unsafe control characters are not allowed");
 const timestamp = z.number().int().nonnegative();
 const signature = z.string().regex(/^[a-f0-9]{64}$/);
 const code = z.string().regex(/^[0-9]{8}$/);
 const challenge = z.string().regex(/^[A-Z0-9]{6}$/);
-const detailValue = z.union([z.string().max(2048), z.number().finite(), z.boolean(), z.null()]);
+const detailValue = z.union([
+	z
+		.string()
+		.max(2048)
+		.refine((value) => !hasUnsafeControlChar(value), "Unsafe control characters are not allowed"),
+	z.number().finite(),
+	z.boolean(),
+	z.null(),
+]);
 const details = z.record(id, detailValue).refine((value) => Object.keys(value).length <= 32);
+const auditDetails = details.refine(
+	(value) =>
+		Object.entries(value).every(
+			([key, item]) =>
+				!["walSequence", "walSignature", "walPrevious", "reportSource"].includes(key) &&
+				(typeof item !== "number" || Number.isSafeInteger(item)),
+		),
+	"Signed WAL detail must be an unambiguous safe integer map without reserved metadata",
+);
+const liveAuditDetails = details.refine(
+	(value) =>
+		!Object.hasOwn(value, "reportSource") &&
+		Object.values(value).every((item) => typeof item !== "number" || Number.isSafeInteger(item)),
+	"Live WAL detail cannot override persisted metadata or contain ambiguous numbers",
+);
 const base64 = z
 	.string()
 	.max(DEVICE_MAX_FRAME_BYTES)
@@ -37,23 +73,51 @@ const pendingAudit = z.strictObject({
 	eventId: id,
 	eventType: auditKind,
 	occurredAt: timestamp,
-	detail: details,
+	detail: auditDetails,
 	signature,
 });
+const walCursorFields = {
+	sequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+	signature: z.union([z.literal(""), signature]),
+};
+const walCursor = z
+	.strictObject(walCursorFields)
+	.refine((value) => (value.sequence === 0) === (value.signature === ""));
 const alert = {
 	eventId: id,
 	signalOrAction: name,
 	actorUser: name,
 	occurredAt: timestamp,
-	detail: details,
+	detail: liveAuditDetails,
 };
-const scope = z.enum(["os_pkg", "java_jar", "python_pip", "node_npm", "ports_procs"]);
-const scopes = z
-	.array(scope)
+export const ALL_SBOM_SCOPES = [
+	"os_pkg",
+	"middleware_runtime",
+	"java_jar",
+	"python_pip",
+	"node_npm",
+	"web_frameworks",
+	"os_config",
+	"ports_procs",
+] as const;
+export const sbomScopeSchema = z.enum(ALL_SBOM_SCOPES);
+export const sbomScopesSchema = z
+	.array(sbomScopeSchema)
 	.min(1)
-	.max(5)
+	.max(ALL_SBOM_SCOPES.length)
 	.refine((value) => new Set(value).size === value.length);
-const probeKey = z.enum(["process_cmdlines", "service_version", "config_grep", "port_listen_check"]);
+const scopes = sbomScopesSchema;
+export const ALL_PROBE_KEYS = [
+	"process_cmdlines",
+	"service_version",
+	"config_grep",
+	"port_listen_check",
+	"software_inventory_search",
+	"config_audit",
+	"file_indicator_check",
+] as const;
+export const probeKeySchema = z.enum(ALL_PROBE_KEYS);
+const probeKey = probeKeySchema;
 
 export const exitPermitSchema = z.strictObject({
 	agentId: id,
@@ -64,19 +128,42 @@ export const exitPermitSchema = z.strictObject({
 });
 export type ExitPermit = z.infer<typeof exitPermitSchema>;
 
-const hello = z.strictObject({
-	t: z.literal("hello"),
-	agentId: id,
-	hostname: name,
-	osType: z.enum(["windows", "linux", "kylinos"]),
-	osDistro: name,
-	osArch: z.enum(["amd64", "arm64"]),
-	ipAddrs: z.array(z.string().refine((value) => isIP(value) !== 0)).max(128),
-	agentVersion: name,
-	guardEnabled: z.boolean(),
-	bootId: id,
-	pendingAudits: z.array(pendingAudit).max(1024),
+const helloAuthProof = z.strictObject({
+	ts: timestamp,
+	nonce: id,
+	sig: signature,
 });
+
+const hello = z
+	.strictObject({
+		t: z.literal("hello"),
+		agentId: id,
+		hostname: name,
+		osType: z.enum(["windows", "linux", "kylinos"]),
+		osDistro: name,
+		osArch: z.enum(["amd64", "arm64"]),
+		ipAddrs: z.array(z.string().refine((value) => isIP(value) !== 0)).max(128),
+		agentVersion: name,
+		guardEnabled: z.boolean(),
+		bootId: id,
+		pendingAudits: z.array(pendingAudit).max(1024),
+		authProof: helloAuthProof.optional(),
+		syncVersion: z.literal(2).optional(),
+		walTip: walCursor.optional(),
+	})
+	.refine((value) =>
+		value.syncVersion === 2
+			? value.walTip !== undefined && value.pendingAudits.length === 0 && value.authProof !== undefined
+			: value.walTip === undefined,
+	);
+const auditBatch = z
+	.strictObject({
+		t: z.literal("audit_batch"),
+		startSequence: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+		previous: z.union([z.literal(""), signature]),
+		events: z.array(pendingAudit).min(1).max(AGENT_AUDIT_BATCH_EVENTS),
+	})
+	.refine((value) => Buffer.byteLength(JSON.stringify(value)) <= AGENT_AUDIT_BATCH_BYTES);
 const heartbeat = z.strictObject({
 	t: z.literal("hb"),
 	guardAlive: z.literal(true),
@@ -132,6 +219,7 @@ export const agentUpFrameSchema = z.union([
 	exitVerifyOffline,
 	abnormalExitAttempt,
 	guardAlert,
+	auditBatch,
 ]);
 export type AgentUpFrame = z.infer<typeof agentUpFrameSchema>;
 
@@ -140,8 +228,10 @@ const welcome = z.strictObject({
 	agentId: id,
 	serverTime: timestamp,
 	offlineExitEnabled: z.boolean(),
-	deviceSecret: base64.refine((value) => Buffer.from(value, "base64").length === 32).optional(),
 });
+const auditAck = z
+	.strictObject({ t: z.literal("audit_ack"), ...walCursorFields })
+	.refine((value) => (value.sequence === 0) === (value.signature === ""));
 const sbomCollect = z.strictObject({ t: z.literal("sbom_collect"), reqId: id, scopes });
 const readonlyProbe = z.strictObject({
 	t: z.literal("readonly_probe"),
@@ -173,6 +263,7 @@ export const agentDownFrameSchema = z.union([
 	exitGrantNotice,
 	exitApproved,
 	exitDenied,
+	auditAck,
 ]);
 export type AgentDownFrame = z.infer<typeof agentDownFrameSchema>;
 
@@ -234,6 +325,12 @@ export type PushChunkResult = { ok: true; chunk: Buffer } | { ok: false; error: 
 /** One reqId is one ordered stream; bad chunks never advance its state. */
 export class StreamAssembler {
 	private readonly streams = new Map<string, StreamState>();
+	private readonly maxTotalBytes: number;
+	private totalBytes = 0;
+
+	constructor(maxTotalBytes = AGENT_MAX_GLOBAL_STREAM_BYTES) {
+		this.maxTotalBytes = maxTotalBytes;
+	}
 
 	push(
 		reqId: string,
@@ -241,21 +338,33 @@ export class StreamAssembler {
 		b64: string,
 		options: { buffer?: boolean; limitBytes?: number } = {},
 	): PushChunkResult {
-		if (!id.safeParse(reqId).success || !Number.isSafeInteger(seq) || seq < 0)
+		if (!SAFE_ID_REGEX.test(reqId) || !Number.isSafeInteger(seq) || seq < 0)
 			return { ok: false, error: "Invalid stream identity or sequence" };
-		if (!base64.safeParse(b64).success || !encodeFrame({ t: "data", reqId, seq, b64, done: false }).ok)
+		if (
+			typeof b64 !== "string" ||
+			b64.length > DEVICE_MAX_FRAME_BYTES ||
+			b64.length % 4 !== 0 ||
+			Buffer.byteLength(b64) + reqId.length + 64 > DEVICE_MAX_FRAME_BYTES
+		)
 			return { ok: false, error: "Invalid or oversized base64 frame" };
+		const chunk = Buffer.from(b64, "base64");
+		if (chunk.toString("base64") !== b64) return { ok: false, error: "Invalid or oversized base64 frame" };
 		const limit = options.limitBytes ?? DEVICE_MAX_STREAM_BYTES;
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > DEVICE_MAX_STREAM_BYTES)
 			return { ok: false, error: "Invalid stream limit" };
 		const current: StreamState = this.streams.get(reqId) ?? { chunks: [], bytes: 0, nextSeq: 0 };
 		if (seq !== current.nextSeq)
 			return { ok: false, error: `Out-of-order chunk: expected ${current.nextSeq}, received ${seq}` };
-		const chunk = Buffer.from(b64, "base64");
 		if (current.bytes + chunk.length > limit) return { ok: false, error: `Stream exceeds ${limit} bytes` };
+		const shouldBuffer = options.buffer !== false;
+		if (shouldBuffer && this.totalBytes + chunk.length > this.maxTotalBytes)
+			return { ok: false, error: `Global stream buffer exceeds ${this.maxTotalBytes} bytes` };
 		current.bytes += chunk.length;
 		current.nextSeq += 1;
-		if (options.buffer !== false) current.chunks.push(chunk);
+		if (shouldBuffer) {
+			current.chunks.push(chunk);
+			this.totalBytes += chunk.length;
+		}
 		this.streams.set(reqId, current);
 		return { ok: true, chunk };
 	}
@@ -264,9 +373,15 @@ export class StreamAssembler {
 		const state = this.streams.get(reqId);
 		if (!state) return undefined;
 		this.streams.delete(reqId);
+		const buffered = state.chunks.reduce((sum, part) => sum + part.length, 0);
+		this.totalBytes = Math.max(0, this.totalBytes - buffered);
 		return state.chunks.length ? Buffer.concat(state.chunks) : Buffer.alloc(0);
 	}
 	discard(reqId: string): void {
+		const state = this.streams.get(reqId);
+		if (!state) return;
+		const buffered = state.chunks.reduce((sum, part) => sum + part.length, 0);
+		this.totalBytes = Math.max(0, this.totalBytes - buffered);
 		this.streams.delete(reqId);
 	}
 	bytesOf(reqId: string): number | undefined {
@@ -274,9 +389,13 @@ export class StreamAssembler {
 	}
 	clear(): void {
 		this.streams.clear();
+		this.totalBytes = 0;
 	}
 	get size(): number {
 		return this.streams.size;
+	}
+	get bufferedBytes(): number {
+		return this.totalBytes;
 	}
 }
 

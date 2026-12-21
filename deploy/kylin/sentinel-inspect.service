@@ -1,5 +1,5 @@
 [Unit]
-Description=SentinelInspect offline inspection manager
+Description=LingJing Inspect (灵镜智查) offline inspection manager
 After=network-online.target
 Wants=network-online.target
 

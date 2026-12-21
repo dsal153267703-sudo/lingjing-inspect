@@ -1,12 +1,14 @@
 /** Private-enterprise IM configuration and bounded group-robot delivery. */
-import { createHmac, randomUUID, X509Certificate } from "node:crypto";
+import { createHmac, X509Certificate } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { type ClientRequest, request as httpRequest, type RequestOptions } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { createSecureContext } from "node:tls";
+import { writePrivateJsonAtomic } from "../lib/fs-safe.js";
+import { isPlainObject } from "../lib/text-sanitize.js";
 
 export type ImChannel = "dingtalk" | "feishu" | "wecom";
 export interface ImRecipient {
@@ -50,6 +52,19 @@ export interface ImConfig {
 	webhooks: WebhookTarget[];
 	apps: AppTarget[];
 }
+export type WebhookTargetView = Omit<WebhookTarget, "secret" | "caCertPem"> & {
+	hasSecret: boolean;
+	hasCustomCa: boolean;
+};
+export type AppTargetView = Omit<AppTarget, "appSecret" | "corpSecret" | "caCertPem"> & {
+	hasAppSecret: boolean;
+	hasCorpSecret: boolean;
+	hasCustomCa: boolean;
+};
+export interface ImConfigView {
+	webhooks: WebhookTargetView[];
+	apps: AppTargetView[];
+}
 export interface ImDelivery {
 	id: string;
 	channel: ImChannel;
@@ -63,7 +78,7 @@ const REQUEST_TIMEOUT_MS = 3000;
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/;
 
 function object(value: unknown): Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+	return isPlainObject(value) ? value : {};
 }
 
 function text(value: unknown): string {
@@ -141,6 +156,91 @@ function normalizeConfig(value: unknown): ImConfig {
 	return { webhooks, apps };
 }
 
+function sameImOrigin(left: string | undefined, right: string | undefined): boolean {
+	if (!left?.trim() || !right?.trim()) return !left?.trim() && !right?.trim();
+	try {
+		return new URL(left.trim()).origin === new URL(right.trim()).origin;
+	} catch {
+		return false;
+	}
+}
+
+export function imConfigView(config: ImConfig): ImConfigView {
+	return {
+		webhooks: config.webhooks.map(({ secret, caCertPem, ...rest }) => ({
+			...rest,
+			hasSecret: Boolean(secret),
+			hasCustomCa: Boolean(caCertPem),
+		})),
+		apps: config.apps.map(({ appSecret, corpSecret, caCertPem, ...rest }) => ({
+			...rest,
+			hasAppSecret: Boolean(appSecret),
+			hasCorpSecret: Boolean(corpSecret),
+			hasCustomCa: Boolean(caCertPem),
+		})),
+	};
+}
+
+/** Merge incoming IM config with optional secret preservation flags (same-origin protected). */
+export function resolveIncomingImConfig(value: unknown, existing: ImConfig): ImConfig {
+	const source = object(value);
+	if (!Array.isArray(source.webhooks) || !Array.isArray(source.apps)) throw new Error("IM 配置格式无效");
+	if (source.webhooks.length > 50 || source.apps.length > 50) throw new Error("IM 配置项数量超限");
+	const priorWebhooks = new Map(existing.webhooks.map((w) => [w.id, w]));
+	const priorApps = new Map(existing.apps.map((a) => [a.id, a]));
+	const mergedWebhooks = source.webhooks.map((item) => {
+		const input = object(item);
+		const id = text(input.id);
+		const prior = priorWebhooks.get(id);
+		const webhook = text(input.webhook);
+		const apiBaseUrl = optionalText(input.apiBaseUrl);
+		const incomingSecret = optionalText(input.secret);
+		const preserveSecret = input.preserveSecret === true;
+		if (!incomingSecret && preserveSecret && prior?.secret) {
+			if (!sameImOrigin(webhook, prior.webhook) || !sameImOrigin(apiBaseUrl, prior.apiBaseUrl)) {
+				throw new Error("修改机器人推送地址或私有化网关源站后不可沿用原加签密钥，请重新填写");
+			}
+		}
+		const secret = incomingSecret ?? (preserveSecret ? prior?.secret : undefined);
+		const caCertPem = optionalText(input.caCertPem) ?? (input.preserveCaCert === true ? prior?.caCertPem : undefined);
+		return {
+			...input,
+			webhook,
+			...(apiBaseUrl ? { apiBaseUrl } : { apiBaseUrl: undefined }),
+			...(secret ? { secret } : { secret: undefined }),
+			...(caCertPem ? { caCertPem } : { caCertPem: undefined }),
+		};
+	});
+	const mergedApps = source.apps.map((item) => {
+		const input = object(item);
+		const id = text(input.id);
+		const prior = priorApps.get(id);
+		const apiBaseUrl = text(input.apiBaseUrl);
+		const incomingAppSecret = optionalText(input.appSecret);
+		const incomingCorpSecret = optionalText(input.corpSecret);
+		const preserveAppSecret = input.preserveAppSecret === true;
+		const preserveCorpSecret = input.preserveCorpSecret === true;
+		if (
+			((!incomingAppSecret && preserveAppSecret && prior?.appSecret) ||
+				(!incomingCorpSecret && preserveCorpSecret && prior?.corpSecret)) &&
+			!sameImOrigin(apiBaseUrl, prior?.apiBaseUrl)
+		) {
+			throw new Error("修改企业应用服务源站地址后不可沿用原密钥，请重新填写");
+		}
+		const appSecret = incomingAppSecret ?? (preserveAppSecret ? prior?.appSecret : undefined);
+		const corpSecret = incomingCorpSecret ?? (preserveCorpSecret ? prior?.corpSecret : undefined);
+		const caCertPem = optionalText(input.caCertPem) ?? (input.preserveCaCert === true ? prior?.caCertPem : undefined);
+		return {
+			...input,
+			apiBaseUrl,
+			...(appSecret ? { appSecret } : { appSecret: undefined }),
+			...(corpSecret ? { corpSecret } : { corpSecret: undefined }),
+			...(caCertPem ? { caCertPem } : { caCertPem: undefined }),
+		};
+	});
+	return normalizeConfig({ webhooks: mergedWebhooks, apps: mergedApps });
+}
+
 export function imConfigPath(dataDir: string): string {
 	return join(dataDir, "im-config.json");
 }
@@ -153,23 +253,7 @@ export function loadImConfig(dataDir: string): ImConfig {
 
 /** Credentials are stored only in a private file and replaced atomically. */
 export function saveImConfig(dataDir: string, config: ImConfig): void {
-	const normalized = normalizeConfig(config);
-	mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-	const path = imConfigPath(dataDir);
-	const temporary = `${path}.${randomUUID()}.tmp`;
-	try {
-		writeFileSync(temporary, `${JSON.stringify(normalized, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-		chmodSync(temporary, 0o600);
-		renameSync(temporary, path);
-		chmodSync(path, 0o600);
-	} catch (error) {
-		try {
-			unlinkSync(temporary);
-		} catch {
-			/* temporary file may not exist */
-		}
-		throw error;
-	}
+	writePrivateJsonAtomic(imConfigPath(dataDir), normalizeConfig(config));
 }
 
 function normalizedHost(value: string): string {
@@ -179,20 +263,36 @@ function normalizedHost(value: string): string {
 		.replace(/\.$/, "");
 }
 
-function isPrivateIp(value: string): boolean {
+function unwrapMappedIpv4(value: string): string {
 	const host = normalizedHost(value);
+	const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+	if (dotted?.[1] && isIP(dotted[1]) === 4) return dotted[1];
+	const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+	if (hex?.[1] && hex[2]) {
+		const high = Number.parseInt(hex[1], 16);
+		const low = Number.parseInt(hex[2], 16);
+		return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+	}
+	return host;
+}
+
+function isPrivateIp(value: string): boolean {
+	const host = unwrapMappedIpv4(value);
 	if (isIP(host) === 4) {
+		if (host === "100.100.100.200") return false;
 		const [first, second] = host.split(".").map(Number);
 		return (
 			first === 10 ||
 			first === 127 ||
 			(first === 172 && (second ?? 0) >= 16 && (second ?? 0) <= 31) ||
 			(first === 192 && second === 168) ||
-			(first === 169 && second === 254) ||
 			(first === 100 && (second ?? 0) >= 64 && (second ?? 0) <= 127)
 		);
 	}
-	if (isIP(host) === 6) return host === "::1" || /^(?:fc|fd|fe[89ab])[0-9a-f:]*/.test(host);
+	if (isIP(host) === 6) {
+		if (host === "fd00:ec2::254") return false;
+		return host === "::1" || /^(?:fc|fd)[0-9a-f:]*/.test(host);
+	}
 	return false;
 }
 
@@ -246,14 +346,34 @@ function validateCa(caCertPem?: string): void {
 	createSecureContext({ ca: caCertPem });
 }
 
-async function privateAddress(url: URL): Promise<{ address: string; family: 4 | 6 }> {
+function isMetadataOrLinkLocalIp(value: string): boolean {
+	const host = unwrapMappedIpv4(value);
+	if (isIP(host) === 4) {
+		if (host === "100.100.100.200") return true;
+		const [first, second] = host.split(".").map(Number);
+		return (first === 169 && second === 254) || first === 0;
+	}
+	if (isIP(host) === 6) {
+		return host === "fd00:ec2::254" || host === "::" || /^fe[89ab][0-9a-f]:/i.test(host);
+	}
+	return false;
+}
+
+async function resolveSafePublicOrPrivateAddress(
+	url: URL,
+	requirePrivate: boolean,
+): Promise<{ address: string; family: 4 | 6 }> {
 	const host = normalizedHost(url.hostname);
 	if (isIP(host)) {
-		if (!isPrivateIp(host)) throw new Error("IM 网关解析到公网地址");
+		if (isMetadataOrLinkLocalIp(host)) throw new Error("IM 网关禁止指向元数据或链路本地地址");
+		if (requirePrivate && !isPrivateIp(host)) throw new Error("IM 网关解析到公网地址");
 		return { address: host, family: isIP(host) as 4 | 6 };
 	}
 	const addresses = await dnsLookup(host, { all: true, verbatim: true });
-	if (!addresses.length || addresses.some((entry) => !isPrivateIp(entry.address)))
+	if (!addresses.length) throw new Error("IM 网关域名解析失败");
+	if (addresses.some((entry) => isMetadataOrLinkLocalIp(entry.address)))
+		throw new Error("IM 网关禁止解析到元数据或链路本地地址");
+	if (requirePrivate && addresses.some((entry) => !isPrivateIp(entry.address)))
 		throw new Error("IM 网关解析到公网地址");
 	const first = addresses[0];
 	if (!first || (first.family !== 4 && first.family !== 6)) throw new Error("IM 网关地址族无效");
@@ -269,6 +389,7 @@ export function requestImJson(
 		headers?: Record<string, string>;
 		caCertPem?: string | undefined;
 		timeoutMs?: number;
+		assertCanContinue?: (() => void) | undefined;
 	} = {},
 ): Promise<{ status: number; ok: boolean; data: unknown }> {
 	const url = gatewayUrl(urlText);
@@ -294,8 +415,14 @@ export function requestImJson(
 		}, timeoutMs);
 		void (async () => {
 			const enforcePrivate = process.env.SENTINEL_OFFLINE !== "0" || isControlledHost(url.hostname);
-			const pinned = enforcePrivate ? await privateAddress(privateEndpointUrl(urlText)) : undefined;
+			const pinned = await resolveSafePublicOrPrivateAddress(
+				enforcePrivate ? privateEndpointUrl(urlText) : url,
+				enforcePrivate,
+			);
 			if (done) return;
+			// DNS and provider-token calls can yield while an operator loses access.
+			// Recheck immediately before opening each outbound request.
+			options.assertCanContinue?.();
 			const requestOptions: RequestOptions = {
 				method: options.method ?? (body ? "POST" : "GET"),
 				agent: false,
@@ -393,6 +520,7 @@ export async function sendWebhookNotifications(
 	config: ImConfig,
 	message: ImMessage,
 	recipient?: ImRecipient,
+	assertCanContinue?: () => void,
 ): Promise<ImDelivery[]> {
 	return Promise.all(
 		config.webhooks
@@ -406,6 +534,7 @@ export async function sendWebhookNotifications(
 						method: "POST",
 						body: buildWebhookPayload(target, message, recipient),
 						caCertPem: target.caCertPem,
+						assertCanContinue,
 					});
 					const data = object(reply.data);
 					const success = reply.ok && (target.channel === "feishu" ? data.code === 0 : data.errcode === 0);

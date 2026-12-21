@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,29 +37,71 @@ func (a *agent) firstGuardPulse(ctx context.Context) error {
 func (a *agent) pulseGuard(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	consecutiveFailures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			connected := a.client != nil && a.client.Connected()
 			attempt, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
-			err := guard.Pulse(attempt, a.cfg.GuardIPC)
+			err := guard.PulseWithStatus(attempt, a.cfg.GuardIPC, connected)
 			cancel()
-			a.guardAlive.Store(err == nil)
+			if err == nil {
+				consecutiveFailures = 0
+				a.guardAlive.Store(true)
+				continue
+			}
+			a.guardAlive.Store(false)
+			consecutiveFailures++
+			if consecutiveFailures >= 5 && !a.authorized.Load() {
+				if a.log != nil {
+					_, _ = a.log.Append("tamper_detected", map[string]any{
+						"source":         "agent",
+						"signalOrAction": "guard_process_lost",
+						"offlineReason":  "守护进程失联，客户端自动退出以触发重启恢复",
+					}, time.Now())
+				}
+				a.guardLost.Store(true)
+				if a.cancel != nil {
+					a.cancel()
+				}
+				return
+			}
 		}
 	}
 }
 func (a *agent) serveControl(ctx context.Context, listener net.Listener) {
 	go func() { <-ctx.Done(); _ = listener.Close() }()
+	// Bound concurrent local IPC handlers so a local unprivileged process cannot
+	// exhaust goroutines or file descriptors on the agent control pipe/socket.
+	sem := make(chan struct{}, 8)
+	consecutiveErrs := 0
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			if ctx.Err() == nil {
-				a.cancel()
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
 			}
-			return
+			consecutiveErrs++
+			if consecutiveErrs >= 20 {
+				a.cancel()
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
-		go a.serveControlConn(conn)
+		consecutiveErrs = 0
+		select {
+		case sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-sem }()
+				a.serveControlConn(c)
+			}(conn)
+		default:
+			_ = ipc.WriteResponse(conn, ipc.Response{Error: "local control channel busy"})
+			_ = conn.Close()
+		}
 	}
 }
 func (a *agent) serveControlConn(conn net.Conn) {
@@ -70,21 +113,49 @@ func (a *agent) serveControlConn(conn net.Conn) {
 	}
 	result := a.handleLocal(request)
 	_ = ipc.WriteResponse(conn, result)
+	if result.OK && a.authorized.Load() && a.cancel != nil {
+		// Flush the authorized-exit acknowledgement to sentinel-ctl / sentinel-tray
+		// before cancelling the agent context so the local caller never sees a premature EOF.
+		_ = conn.Close()
+		a.cancel()
+	}
 }
 func (a *agent) handleLocal(request ipc.Request) ipc.Response {
 	if err := request.Validate(); err != nil {
 		return ipc.Response{Error: "invalid local request"}
 	}
+	connected := a.client != nil && a.client.Connected()
+	if request.Action == "status" {
+		host, _ := os.Hostname()
+		a.mu.Lock()
+		grantActive := a.grantID != "" && a.grantUntil > time.Now().UnixMilli()
+		a.mu.Unlock()
+		state := "protected"
+		if a.authorized.Load() {
+			state = "exit_authorized"
+		}
+		return ipc.Response{
+			OK:              true,
+			AgentID:         a.cfg.AgentID,
+			Hostname:        host,
+			Version:         a.cfg.Version,
+			Connected:       connected,
+			GuardAlive:      a.guardAlive.Load(),
+			ProtectionState: state,
+			GrantActive:     grantActive,
+		}
+	}
 	if !a.guardAlive.Load() {
 		return ipc.Response{Error: "guard unavailable"}
 	}
-	connected := a.client != nil && a.client.Connected()
 	switch request.Action {
 	case "challenge":
 		if connected {
 			return ipc.Response{Error: "offline challenge requires a disconnected manager"}
 		}
-		code, err := a.offline.Challenge()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		code, err := guard.OfflineChallenge(ctx, a.cfg.GuardIPC)
 		if err != nil {
 			return ipc.Response{Error: boundError(err)}
 		}
@@ -94,11 +165,14 @@ func (a *agent) handleLocal(request ipc.Request) ipc.Response {
 			if connected {
 				return ipc.Response{Error: "offline response requires a disconnected manager"}
 			}
-			p, err := a.offline.VerifyOffline(request.Challenge, request.Code, time.Now())
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			remaining, known, err := guard.VerifyOffline(ctx, a.cfg.GuardIPC, request.Challenge, request.Code)
 			if err != nil {
-				return ipc.Response{Error: boundError(err), AttemptsRemaining: a.offline.RemainingAttempts(), AttemptsKnown: true}
+				return ipc.Response{Error: boundError(err), AttemptsRemaining: remaining, AttemptsKnown: known}
 			}
-			return a.approveLocal(p)
+			a.authorized.Store(true)
+			return ipc.Response{OK: true, AgentID: a.cfg.AgentID}
 		}
 		if !connected {
 			return ipc.Response{Error: "manager is offline; request an offline challenge"}
@@ -130,16 +204,8 @@ func (a *agent) handleLocal(request ipc.Request) ipc.Response {
 		return ipc.Response{Error: "unsupported local action"}
 	}
 }
-func (a *agent) approveLocal(permit exitauth.ExitPermit) ipc.Response {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := a.acceptPermit(ctx, permit); err != nil {
-		return ipc.Response{Error: boundError(err)}
-	}
-	return ipc.Response{OK: true, AgentID: a.cfg.AgentID}
-}
 func (a *agent) acceptPermit(ctx context.Context, permit exitauth.ExitPermit) error {
-	if err := exitauth.VerifyPermit(a.secret, permit, a.cfg.AgentID, time.Now()); err != nil {
+	if err := exitauth.ValidatePermitShape(permit, a.cfg.AgentID, time.Now()); err != nil {
 		return err
 	}
 	if err := guard.SendPermit(ctx, a.cfg.GuardIPC, permit); err != nil {
@@ -147,7 +213,11 @@ func (a *agent) acceptPermit(ctx context.Context, permit exitauth.ExitPermit) er
 	}
 	a.authorized.Store(true)
 	if a.cancel != nil {
-		a.cancel()
+		// Safety fallback if acceptPermit was invoked outside serveControlConn;
+		// normal local IPC callers trigger a.cancel() immediately after flushing the reply.
+		time.AfterFunc(250*time.Millisecond, func() {
+			a.cancel()
+		})
 	}
 	return nil
 }

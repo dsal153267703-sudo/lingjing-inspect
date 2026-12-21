@@ -18,6 +18,12 @@ func TestGuardDirectorySeparateFromTraversableDesktopParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	address := filepath.Join(base, "guard", "guard.sock")
+	if os.Geteuid() != 0 {
+		if err := prepareGuardDirectory(address); err == nil {
+			t.Fatal("non-root process created a Guard-owned IPC directory")
+		}
+		return
+	}
 	if err := prepareGuardDirectory(address); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +36,7 @@ func TestGuardDirectorySeparateFromTraversableDesktopParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner, ok := private.Sys().(*syscall.Stat_t)
-	if parent.Mode().Perm() != 0o755 || !ok || owner.Uid != uint32(os.Geteuid()) || private.Mode().Perm() != 0o700 {
+	if parent.Mode().Perm() != 0o755 || !ok || owner.Uid != 0 || private.Mode().Perm() != 0o711 {
 		t.Fatalf("desktop parent or guard directory permission changed: base=%v guard=%v", parent.Mode(), private.Mode())
 	}
 }
@@ -75,5 +81,35 @@ func TestGuardRuntimeParentRejectsWorldWritableOrSymlink(t *testing.T) {
 	}
 	if err := verifyGuardRuntimeParent(link); err == nil {
 		t.Fatal("accepted symlinked runtime parent")
+	}
+}
+
+func TestAgentControlDirectoryOwnershipAndMode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "control")
+	if os.Geteuid() != 0 {
+		if err := prepareAgentControlDirectory(dir, uint32(os.Geteuid()), uint32(os.Getegid())); err == nil {
+			t.Fatal("non-root process provisioned an Agent control directory")
+		}
+		return
+	}
+	if err := prepareAgentControlDirectory(dir, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != 65534 || owner.Gid != 65534 || info.Mode().Perm() != 0o710 {
+		t.Fatalf("control directory is not dedicated Agent:group 0710: %v", info)
+	}
+	if err := prepareAgentControlDirectory(dir, 65534, 65534); err != nil {
+		t.Fatalf("idempotent runtime prep failed: %v", err)
+	}
+	if err := os.Chmod(dir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareAgentControlDirectory(dir, 65534, 65534); err == nil {
+		t.Fatal("accepted group-writable Agent control directory")
 	}
 }

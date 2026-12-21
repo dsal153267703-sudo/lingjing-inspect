@@ -92,7 +92,6 @@ describe("agent WebSocket frames", () => {
 				agentId: "agent-1",
 				serverTime: 1,
 				offlineExitEnabled: true,
-				deviceSecret: Buffer.alloc(32).toString("base64"),
 			},
 			{ t: "sbom_collect", reqId: "req-1", scopes: ["os_pkg", "ports_procs"] },
 			{
@@ -106,6 +105,7 @@ describe("agent WebSocket frames", () => {
 			{ t: "exit_approved", reqId: "req-3", exitPermit: permit },
 			{ t: "exit_denied", reqId: "req-4", reason: "locked", lockedUntil: 1_700_000_000_000 },
 		];
+		expect(isAgentDownFrame({ ...downlink[0], deviceSecret: Buffer.alloc(32).toString("base64") })).toBe(false);
 		for (const frame of downlink) {
 			expect(isAgentDownFrame(frame)).toBe(true);
 			const encoded = encodeAgentFrame(frame);

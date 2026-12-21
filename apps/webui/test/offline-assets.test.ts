@@ -12,6 +12,18 @@ function sourceFiles(path: string): string[] {
 }
 
 describe("offline frontend assets and clean product boundary", () => {
+	it("provides local icons for the console and standalone public fill page", () => {
+		const consoleHtml = readFileSync(join(webui, "index.html"), "utf8");
+		const fillHtml = readFileSync(join(webui, "fill.html"), "utf8");
+		const favicon = readFileSync(join(webui, "public", "favicon.svg"), "utf8");
+		expect(consoleHtml).toContain('href="/favicon.svg"');
+		expect(fillHtml).toContain('href="data:image/svg+xml,');
+		expect(favicon).toContain("<svg ");
+		expect(favicon).not.toMatch(/<script\b|<image\b|<foreignObject\b/i);
+		expect(consoleHtml).not.toMatch(/<link\b[^>]+href="https?:\/\//i);
+		expect(fillHtml).not.toMatch(/<link\b[^>]+href="https?:\/\//i);
+	});
+
 	it("contains no remote scripts, fonts, images, stylesheets or legacy console modules", () => {
 		const files = [join(webui, "index.html"), join(webui, "fill.html"), ...sourceFiles(join(webui, "src"))];
 		for (const file of files) {

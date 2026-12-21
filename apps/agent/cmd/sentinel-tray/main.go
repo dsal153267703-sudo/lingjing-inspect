@@ -15,6 +15,7 @@ import (
 
 func main() {
 	address := flag.String("ipc", ipc.DefaultAddress(), "local agent IPC endpoint")
+	show := flag.Bool("show", false, "show the status and authorized-exit window immediately on startup")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
@@ -22,7 +23,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := trayui.Run(ctx, *address); err != nil {
+	if err := trayui.RunWithOptions(ctx, *address, *show); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

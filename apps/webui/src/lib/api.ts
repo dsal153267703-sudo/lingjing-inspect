@@ -62,3 +62,19 @@ export async function apiPages<T>(path: string, key: string): Promise<T[]> {
 	}
 	throw new Error("List exceeds the supported 10,000-row UI limit");
 }
+
+export const agentIdPattern = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/;
+
+export function agentPath(agentId: string): string {
+	if (!agentIdPattern.test(agentId)) throw new Error("终端编号格式无效");
+	return `/api/agents/${agentId}`;
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+	const url = URL.createObjectURL(blob);
+	const anchor = document.createElement("a");
+	anchor.href = url;
+	anchor.download = filename;
+	anchor.click();
+	window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}

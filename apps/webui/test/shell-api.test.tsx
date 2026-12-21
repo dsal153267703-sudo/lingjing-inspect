@@ -11,7 +11,7 @@ describe("four-domain console and public fill routing", () => {
 		expect(navigationGroups.map((group) => group.title)).toEqual([
 			"排查工作台",
 			"规则与报告",
-			"检查终端与退出审计",
+			"灵镜探针与退出审计",
 			"系统设置",
 		]);
 		expect(navigationGroups.flatMap((group) => group.items.map((item) => item.id))).toEqual([
@@ -56,8 +56,13 @@ describe("four-domain console and public fill routing", () => {
 			<App initialPath="/agents" initialSession={{ authenticated: true, setupRequired: false }} />,
 		);
 		expect(ready).toContain("主导航");
-		expect(ready).toContain("检查终端");
+		expect(ready).toContain("灵镜探针");
 		expect(ready).not.toContain("ProjectSwitcher");
+		const limitedNav = renderToStaticMarkup(
+			<Navigation active="inventory" allowedPages={new Set(["dashboard", "inventory"])} onNavigate={() => undefined} />,
+		);
+		expect(limitedNav).toContain("资产与组件");
+		expect(limitedNav).not.toContain("系统设置");
 	});
 });
 

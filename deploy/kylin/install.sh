@@ -20,7 +20,7 @@ SQLite/TLS self-check without installing a service. The normal install requires
 root, preserves an existing data directory, and refuses to replace /opt files.
 USAGE
 }
-die() { printf 'SentinelInspect install: %s\n' "$*" >&2; exit 1; }
+die() { printf 'LingJing Inspect install: %s\n' "$*" >&2; exit 1; }
 while (( $# )); do
   case "$1" in
     --check) check_only=1; shift ;;

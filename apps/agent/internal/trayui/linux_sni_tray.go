@@ -29,7 +29,9 @@ const sniPath = dbus.ObjectPath("/StatusNotifierItem")
 // The form is exclusively loopback-bound. A one-time unpredictable CSRF token,
 // Origin check and no-store/CSP headers prevent a web page on another origin
 // from submitting the local operator's password on their behalf.
-const page = `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>检查端授权退出</title><body><h1>检查端授权退出</h1><p>{{.Status}}</p><p>Agent ID: {{.AgentID}}　离线挑战码: {{.Challenge}}</p><form method="post" action="/submit"><input type="hidden" name="csrf" value="{{.Token}}"><label>8 位数字码<input name="code" type="password" inputmode="numeric" minlength="8" maxlength="8" pattern="[0-9]{8}" autocomplete="off"></label><input type="hidden" name="challenge" value="{{.Challenge}}"><button name="action" value="online">验证在线退出</button><button name="action" value="offline">验证离线退出</button><button name="action" value="challenge" formnovalidate>生成离线挑战码</button></form></body></html>`
+const page = `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>灵镜探针授权退出</title><body><h1>灵镜探针授权退出</h1><p>{{.Status}}</p><p>Agent ID: {{.AgentID}}　离线挑战码: {{.Challenge}}</p><form method="post" action="/submit"><input type="hidden" name="csrf" value="{{.Token}}"><label>8 位数字码<input name="code" type="password" inputmode="numeric" minlength="8" maxlength="8" pattern="[0-9]{8}" autocomplete="off"></label><input type="hidden" name="challenge" value="{{.Challenge}}"><button name="action" value="online">验证在线退出</button><button name="action" value="offline">验证离线退出</button><button name="action" value="challenge" formnovalidate>生成离线挑战码</button></form></body></html>`
+
+var exitPageTemplate = template.Must(template.New("exit").Parse(page))
 
 type sniItem struct{ activate func() }
 
@@ -65,7 +67,7 @@ func (d *dialog) render(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-	_ = template.Must(template.New("exit").Parse(page)).Execute(w, view)
+	_ = exitPageTemplate.Execute(w, view)
 }
 
 func (d *dialog) handleSubmit(w http.ResponseWriter, r *http.Request) {
@@ -90,6 +92,26 @@ func (d *dialog) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid or used token", http.StatusForbidden)
 		return
 	}
+	currentChallenge := d.challenge
+	action := r.PostForm.Get("action")
+	request := ipc.Request{Action: "exit", Mode: "online", Code: r.PostForm.Get("code")}
+	switch action {
+	case "challenge":
+		request = ipc.Request{Action: "challenge", Mode: "offline_challenge"}
+	case "offline":
+		request.Mode = "offline_challenge"
+		request.Challenge = r.PostForm.Get("challenge")
+		if request.Challenge != currentChallenge || currentChallenge == "" {
+			d.mu.Unlock()
+			http.Error(w, "offline challenge mismatch", http.StatusForbidden)
+			return
+		}
+	case "online":
+	default:
+		d.mu.Unlock()
+		http.Error(w, "unsupported action", http.StatusBadRequest)
+		return
+	}
 	newToken, err := randomToken()
 	if err != nil {
 		d.mu.Unlock()
@@ -97,25 +119,13 @@ func (d *dialog) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.token = newToken
-	currentChallenge := d.challenge
 	d.mu.Unlock()
-	request := ipc.Request{Action: "exit", Mode: "online", Code: r.PostForm.Get("code")}
-	switch r.PostForm.Get("action") {
-	case "challenge":
-		request = ipc.Request{Action: "challenge", Mode: "offline_challenge"}
-	case "offline":
-		request.Mode = "offline_challenge"
-		request.Challenge = r.PostForm.Get("challenge")
-		if request.Challenge != currentChallenge || currentChallenge == "" {
-			http.Error(w, "offline challenge mismatch", http.StatusForbidden)
-			return
-		}
-	case "online":
-	default:
-		http.Error(w, "unsupported action", http.StatusBadRequest)
-		return
+	timeout := 15 * time.Second
+	if request.Action == "exit" && request.Mode == "online" {
+		// Leave room for the agent's 30s manager verification wait.
+		timeout = 40 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	response, err := ipc.Exchange(ctx, d.address, request)
 	d.mu.Lock()
@@ -189,8 +199,8 @@ func nativePasswordFallback(ctx context.Context, address string) error {
 	var showChallenge func(string) []string
 	if found, err := exec.LookPath("zenity"); err == nil {
 		path = found
-		passwordArgs = []string{"--password", "--title=SentinelInspect：授权退出"}
-		choiceArgs = []string{"--list", "--title=SentinelInspect：退出方式", "--column=模式", "在线验证", "离线应急退出"}
+		passwordArgs = []string{"--password", "--title=灵镜探针：授权退出"}
+		choiceArgs = []string{"--list", "--title=灵镜探针：退出方式", "--column=模式", "在线验证", "离线应急退出"}
 		showChallenge = func(message string) []string { return []string{"--info", "--text=" + message} }
 	} else if found, err := exec.LookPath("kdialog"); err == nil {
 		path = found
@@ -250,6 +260,11 @@ func nativePasswordFallback(ctx context.Context, address string) error {
 // Run exposes the Linux/Kylin StatusNotifierItem only in a desktop session.
 // No DISPLAY and no WAYLAND_DISPLAY means the headless CLI is the sole UI.
 func Run(ctx context.Context, address string) error {
+	return RunWithOptions(ctx, address, false)
+}
+
+// RunWithOptions starts the desktop tray and optionally opens the status/exit UI immediately.
+func RunWithOptions(ctx context.Context, address string, openNow bool) error {
 	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		return nil
 	}
@@ -260,19 +275,21 @@ func Run(ctx context.Context, address string) error {
 	defer conn.Close()
 	d := &dialog{address: address}
 	var startMu sync.Mutex
-	var started bool
+	var dialogURL string
 	open := func() {
 		startMu.Lock()
-		defer startMu.Unlock()
-		if started {
-			return
+		url := dialogURL
+		if url == "" {
+			startedURL, err := d.start(ctx)
+			if err != nil {
+				startMu.Unlock()
+				fmt.Fprintln(os.Stderr, "tray dialog:", err)
+				return
+			}
+			dialogURL = startedURL
+			url = startedURL
 		}
-		url, err := d.start(ctx)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "tray dialog:", err)
-			return
-		}
-		started = true
+		startMu.Unlock()
 		if err := openBrowser(url); err != nil {
 			go func() {
 				if err := nativePasswordFallback(ctx, address); err != nil {
@@ -286,7 +303,7 @@ func Run(ctx context.Context, address string) error {
 		return err
 	}
 	_, err = prop.Export(conn, sniPath, prop.Map{sniInterface: {
-		"Category": {Value: "ApplicationStatus"}, "Id": {Value: "sentinel-inspect"}, "Status": {Value: "Active"}, "Title": {Value: "SentinelInspect检查端"}, "IconName": {Value: "security-high"}, "WindowId": {Value: uint32(0)},
+		"Category": {Value: "ApplicationStatus"}, "Id": {Value: "sentinel-inspect"}, "Status": {Value: "Active"}, "Title": {Value: "灵镜探针 (LingJing Agent)"}, "IconName": {Value: "security-high"}, "WindowId": {Value: uint32(0)},
 	}})
 	if err != nil {
 		return err
@@ -302,6 +319,9 @@ func Run(ctx context.Context, address string) error {
 		open()
 		<-ctx.Done()
 		return nil // Browser/password fallback remains active without an SNI host.
+	}
+	if openNow {
+		open()
 	}
 	<-ctx.Done()
 	return nil

@@ -1,8 +1,13 @@
 import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { join, sep } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createAgentStore } from "../src/agent-store.js";
 import { RemediationService } from "../src/agents/remediation-cron.js";
 import { openDatabase } from "../src/db.js";
+import { pendingImPath, sendImNotification } from "../src/im/notify-app.js";
+import { saveImConfig } from "../src/im/notify-webhook.js";
 import { createInspectionStore, hashFillToken } from "../src/inspection-store.js";
 import { createInventoryStore } from "../src/inventory-store.js";
 
@@ -38,6 +43,7 @@ function fixture() {
 		tokenId: token.id,
 		deviceSecret: randomBytes(32),
 	});
+	inventory.createAsset({ systemId: system.id, agentId: agent.id, hostname: "host", hostIp: "10.0.0.1" });
 	const campaign = inspection.campaigns.create({
 		id: "campaign-1",
 		notice_id: null,
@@ -178,6 +184,84 @@ describe("remediation SLA and conservative retest", () => {
 		}
 	});
 
+	it("stops an operator-triggered SLA reminder when authorization is revoked during IM token retrieval", async () => {
+		const f = fixture();
+		const testRoot = realpathSync(join(process.cwd(), "apps", "server", "test"));
+		const dir = realpathSync(mkdtempSync(join(testRoot, ".tmp-remediation-im-")));
+		if (!dir.startsWith(`${testRoot}${sep}`)) throw new Error("Refusing an external test directory");
+		let releaseAuth = (): void => undefined;
+		const authGate = new Promise<void>((resolve) => {
+			releaseAuth = resolve;
+		});
+		let signalAuthStarted = (): void => undefined;
+		const authStarted = new Promise<void>((resolve) => {
+			signalAuthStarted = resolve;
+		});
+		let privateMessages = 0;
+		const provider = createServer(async (request, response) => {
+			if ((request.url ?? "").includes("tenant_access_token")) {
+				signalAuthStarted();
+				await authGate;
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end(JSON.stringify({ code: 0, tenant_access_token: "fixture" }));
+				return;
+			}
+			privateMessages += 1;
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify({ code: 0 }));
+		});
+		let service: RemediationService | undefined;
+		try {
+			await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+			const address = provider.address();
+			if (!address || typeof address === "string") throw new Error("Private IM fixture address unavailable");
+			saveImConfig(dir, {
+				webhooks: [],
+				apps: [
+					{
+						id: "private-owner",
+						channel: "feishu",
+						enabled: true,
+						apiBaseUrl: `http://127.0.0.1:${address.port}`,
+						appId: "fixture-id",
+						appSecret: "fixture-secret",
+					},
+				],
+			});
+			service = new RemediationService(f.inspection, f.inventory, {
+				notify: async ({ recipients, assertCanContinue }) => {
+					const outcome = await sendImNotification(
+						dir,
+						{ title: "整改临期提醒", markdown: "仅授权后发给责任人" },
+						{ feishuOpenId: recipients[0]?.imUserId },
+						assertCanContinue,
+					);
+					return { queued: outcome.queued };
+				},
+			});
+			const task = service.createFromFinalHit(f.result, { dueAt: Date.now() + 60 * 60_000 });
+			let authorized = true;
+			const pending = service.scan(Date.now(), new Set([f.system.id]), new Set([f.campaign.id]), null, (taskId) => {
+				expect(taskId).toBe(task.id);
+				if (!authorized) throw new Error("authorization revoked");
+			});
+			await authStarted;
+			authorized = false;
+			releaseAuth();
+			await expect(pending).rejects.toThrow("authorization revoked");
+			expect(privateMessages).toBe(0);
+			expect(existsSync(pendingImPath(dir))).toBe(false);
+			expect(f.inspection.remediationTasks.get(task.id)?.last_reminded_at).toBeNull();
+			expect(f.inspection.listRemediationLogs(task.id).map((row) => row.action)).not.toContain("reminded");
+		} finally {
+			releaseAuth();
+			service?.close();
+			if (provider.listening) await new Promise<void>((resolve) => provider.close(() => resolve()));
+			f.db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("records read-only probe evidence but requires a human to close or reopen", async () => {
 		const f = fixture();
 		try {
@@ -231,6 +315,81 @@ describe("remediation SLA and conservative retest", () => {
 				"Invalid remediation explanation",
 			);
 			expect(f.inspection.remediationTasks.get(task.id)?.status).toBe("pending_verify");
+		} finally {
+			f.db.close();
+		}
+	});
+
+	it("does not persist retest evidence after the caller loses authorization while the probe is pending", async () => {
+		const f = fixture();
+		try {
+			let finishProbe: ((value: { ok: true; data: Buffer }) => void) | undefined;
+			let signalProbe: (() => void) | undefined;
+			const started = new Promise<void>((resolve) => {
+				signalProbe = resolve;
+			});
+			const probe = new Promise<{ ok: true; data: Buffer }>((resolve) => {
+				finishProbe = resolve;
+			});
+			const gateway = {
+				online: () => true,
+				executeReadOnly: vi.fn(() => {
+					signalProbe?.();
+					return probe;
+				}),
+			};
+			const service = new RemediationService(f.inspection, f.inventory, {
+				notify: async () => ({ queued: false }),
+				gateway,
+			});
+			const task = service.createFromFinalHit(f.result);
+			f.inspection.remediationTasks.update(task.id, { status: "pending_verify" });
+			let revoked = false;
+			const assertAuthorized = () => {
+				if (revoked) throw new Error("authorization revoked");
+			};
+			const running = service.retest(task.id, assertAuthorized);
+			await started;
+			revoked = true;
+			finishProbe?.({ ok: true, data: Buffer.from("version 2") });
+			await expect(running).rejects.toThrow("authorization revoked");
+			expect(gateway.executeReadOnly).toHaveBeenCalledTimes(1);
+			expect(f.inspection.listRemediationLogs(task.id).map((row) => row.action)).not.toContain("retest_evidence");
+		} finally {
+			f.db.close();
+		}
+	});
+
+	it("stops a caller-initiated reminder scan after permission is revoked during IM delivery", async () => {
+		const f = fixture();
+		try {
+			let finishNotify: ((value: { queued: false }) => void) | undefined;
+			let signalNotify: (() => void) | undefined;
+			const started = new Promise<void>((resolve) => {
+				signalNotify = resolve;
+			});
+			const notify = vi.fn(
+				() =>
+					new Promise<{ queued: false }>((resolve) => {
+						finishNotify = resolve;
+						signalNotify?.();
+					}),
+			);
+			const service = new RemediationService(f.inspection, f.inventory, { notify });
+			const now = Date.now();
+			const task = service.createFromFinalHit(f.result, { dueAt: now + 60 * 60 * 1000 });
+			let revoked = false;
+			const assertAuthorized = () => {
+				if (revoked) throw new Error("authorization revoked");
+			};
+			const running = service.scan(now, null, null, null, assertAuthorized);
+			await started;
+			revoked = true;
+			finishNotify?.({ queued: false });
+			await expect(running).rejects.toThrow("authorization revoked");
+			expect(notify).toHaveBeenCalledTimes(1);
+			expect(f.inspection.remediationTasks.get(task.id)?.remind_count).toBe(0);
+			expect(f.inspection.listRemediationLogs(task.id).map((row) => row.action)).not.toContain("reminded");
 		} finally {
 			f.db.close();
 		}

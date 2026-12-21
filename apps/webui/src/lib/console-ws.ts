@@ -1,7 +1,7 @@
 /** Authenticated same-origin console WS; endpoint WSS uses a separate bearer path. */
 export interface ConsoleEvent {
 	t: string;
-	event?: { id?: string; eventType?: string; hostname?: string; severity?: string };
+	event?: { id?: string; eventType?: string; hostname?: string; severity?: string; detailJson?: string };
 }
 
 export function connectConsoleSocket(onEvent: (event: ConsoleEvent) => void): () => void {

@@ -1,15 +1,30 @@
-/** Bounded single-turn JSON completion against private OpenAI-compatible gateways. */
+/** Bounded single-turn JSON completion and connectivity probe for custom OpenAI-compatible gateways. */
 import { lookup } from "node:dns/promises";
 import { type RequestOptions as HttpRequestOptions, request as httpRequest } from "node:http";
 import { type RequestOptions as HttpsRequestOptions, request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { z } from "zod";
-import { loadModelLibrary, type ModelEntry, type ModelRole, resolveRoleModel } from "./model-library.js";
+import type { z } from "zod";
+import {
+	loadModelLibrary,
+	type ModelEntry,
+	type ModelRole,
+	resolveCompletionUrl,
+	resolveModelAuthHeader,
+	resolveRoleModel,
+} from "./model-library.js";
 
 export type { ModelRole } from "./model-library.js";
 export interface CompletionOptions {
 	signal?: AbortSignal;
 	maxTokens?: number;
+}
+export interface ModelConnectionResult {
+	ok: boolean;
+	status: number;
+	latencyMs: number;
+	resolvedUrl: string;
+	preview?: string;
+	error?: string;
 }
 export interface StructuredLlm {
 	complete<T>(
@@ -22,27 +37,53 @@ export interface StructuredLlm {
 }
 
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const replySchema = z.object({ choices: z.array(z.object({ message: z.object({ content: z.string() }) })).min(1) });
 
 function bareHost(hostname: string): string {
 	return hostname.replace(/^\[/, "").replace(/\]$/, "").toLowerCase();
 }
-function privateIp(address: string): boolean {
+function unwrapMappedIpv4(address: string): string {
 	const host = bareHost(address);
+	const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+	if (dotted?.[1] && isIP(dotted[1]) === 4) return dotted[1];
+	const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+	if (hex?.[1] && hex[2]) {
+		const high = Number.parseInt(hex[1], 16);
+		const low = Number.parseInt(hex[2], 16);
+		return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+	}
+	return host;
+}
+function isBlockedMetadataIp(address: string): boolean {
+	const host = unwrapMappedIpv4(address);
+	if (isIP(host) === 4) {
+		const [first, second] = host.split(".").map(Number);
+		return first === 0 || (first === 169 && second === 254) || host === "100.100.100.200";
+	}
+	if (isIP(host) === 6) {
+		return host === "::" || host === "fd00:ec2::254" || /^fe[89ab]/.test(host);
+	}
+	return false;
+}
+function privateIp(address: string): boolean {
+	const host = unwrapMappedIpv4(address);
+	if (isBlockedMetadataIp(host)) return false;
 	if (isIP(host) === 4) {
 		const [first, second] = host.split(".").map(Number);
 		return (
 			first === 10 ||
 			first === 127 ||
-			first === 0 ||
 			(first === 172 && (second ?? 0) >= 16 && (second ?? 0) <= 31) ||
 			(first === 192 && second === 168) ||
-			(first === 169 && second === 254) ||
 			(first === 100 && (second ?? 0) >= 64 && (second ?? 0) <= 127)
 		);
 	}
-	if (isIP(host) === 6) return host === "::1" || /^(?:fc|fd|fe[89ab])[0-9a-f:]*/.test(host);
+	if (isIP(host) === 6) return host === "::1" || /^(?:fc|fd)[0-9a-f:]*/.test(host);
 	return false;
+}
+function redactSecret(text: string, secret: string | undefined): string {
+	const trimmed = secret?.trim();
+	if (!trimmed || trimmed.length < 4) return text;
+	return text.replaceAll(trimmed, "[REDACTED]");
 }
 function controlledHost(hostname: string): boolean {
 	const host = bareHost(hostname);
@@ -51,34 +92,118 @@ function controlledHost(hostname: string): boolean {
 		return true;
 	return (process.env.SENTINEL_PRIVATE_MODEL_HOSTS ?? "").split(",").some((item) => item.trim().toLowerCase() === host);
 }
-async function pinnedAddress(hostname: string): Promise<{ address: string; family: 4 | 6 }> {
+async function resolveTargetAddress(hostname: string): Promise<{ address: string; family: 4 | 6 }> {
 	const host = bareHost(hostname);
-	if (!controlledHost(host)) throw new Error("Model endpoint must be an internal host");
+	const strictPrivate = process.env.SENTINEL_STRICT_PRIVATE_MODEL === "1";
+	if (strictPrivate && !controlledHost(host)) throw new Error("Model endpoint must be an internal host");
 	const addresses = isIP(host)
 		? [{ address: host, family: isIP(host) }]
 		: await lookup(host, { all: true, verbatim: true });
-	if (!addresses.length || addresses.some(({ address }) => !privateIp(address)))
+	if (!addresses.length) throw new Error(`Unable to resolve model host: ${host}`);
+	if (addresses.some(({ address }) => isBlockedMetadataIp(address)))
+		throw new Error("Model endpoint cannot target link-local or cloud metadata addresses");
+	if (strictPrivate && addresses.some(({ address }) => !privateIp(address)))
 		throw new Error("Model endpoint resolved outside the private network");
 	const first = addresses[0];
 	if (!first || (first.family !== 4 && first.family !== 6)) throw new Error("Invalid model endpoint address family");
 	return { address: first.address, family: first.family };
 }
-function completionUrl(baseUrl: string): URL {
-	const url = new URL(baseUrl);
-	if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("Invalid model endpoint protocol");
-	const path = url.pathname.replace(/\/+$/, "");
-	url.pathname = path.endsWith("/chat/completions")
-		? path
-		: path.endsWith("/v1")
-			? `${path}/chat/completions`
-			: `${path}/v1/chat/completions`;
-	return url;
+
+class ModelHttpError extends Error {
+	readonly status: number;
+	readonly detail: string;
+	constructor(status: number, detail: string) {
+		super(detail ? `Model HTTP ${status}: ${detail}` : `Model HTTP ${status}`);
+		this.status = status;
+		this.detail = detail;
+	}
 }
-async function postJson(model: ModelEntry, body: object, signal: AbortSignal): Promise<unknown> {
-	const url = completionUrl(model.baseUrl);
-	const target = await pinnedAddress(url.hostname);
+
+function summarizeErrorBody(raw: string): string {
+	const clean = raw.replace(/\s+/g, " ").trim();
+	if (!clean) return "";
+	try {
+		const parsed = JSON.parse(clean) as { error?: { message?: unknown } | string; message?: unknown };
+		if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim().slice(0, 240);
+		if (parsed.error && typeof parsed.error === "object" && typeof parsed.error.message === "string")
+			return parsed.error.message.trim().slice(0, 240);
+		if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim().slice(0, 240);
+	} catch {
+		/* Non-JSON error body. */
+	}
+	return clean.slice(0, 240);
+}
+
+function extractMessageText(reply: unknown): string | null {
+	if (!reply || typeof reply !== "object") return null;
+	const record = reply as Record<string, unknown>;
+	if (typeof record.output_text === "string") return record.output_text;
+	if (!Array.isArray(record.choices) || !record.choices.length) return null;
+	const first = record.choices[0] as Record<string, unknown> | undefined;
+	if (!first || typeof first !== "object") return null;
+	if (typeof first.text === "string") return first.text;
+	const message = first.message as Record<string, unknown> | undefined;
+	if (!message || typeof message !== "object") return null;
+	if (typeof message.content === "string") return message.content;
+	if (Array.isArray(message.content)) {
+		const joined = message.content
+			.map((part) => {
+				if (typeof part === "string") return part;
+				if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string")
+					return (part as { text: string }).text;
+				return "";
+			})
+			.join("")
+			.trim();
+		return joined || null;
+	}
+	return null;
+}
+
+function parseJsonReply(rawText: string): unknown {
+	const trimmed = rawText.trim();
+	if (!trimmed) return undefined;
+	try {
+		return JSON.parse(trimmed) as unknown;
+	} catch {
+		/* Try stripping markdown code fences or surrounding prose. */
+	}
+	const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+	if (fenced?.[1]) {
+		try {
+			return JSON.parse(fenced[1].trim()) as unknown;
+		} catch {
+			/* Fall through to brace scan. */
+		}
+	}
+	const start = trimmed.indexOf("{");
+	const end = trimmed.lastIndexOf("}");
+	if (start >= 0 && end > start) {
+		try {
+			return JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+async function postJson(
+	model: ModelEntry,
+	body: object,
+	signal: AbortSignal,
+): Promise<{ status: number; resolvedUrl: string; data: unknown }> {
+	const url = resolveCompletionUrl(model.baseUrl, model.urlMode);
+	const target = await resolveTargetAddress(url.hostname);
 	const payload = Buffer.from(JSON.stringify(body));
 	if (payload.length > 1024 * 1024) throw new Error("Model request exceeds 1 MiB");
+	const auth = resolveModelAuthHeader(model);
+	const headers: Record<string, string | number> = {
+		Host: url.host,
+		"Content-Type": "application/json",
+		"Content-Length": payload.length,
+		...(auth ? { [auth[0]]: auth[1] } : {}),
+	};
 	const common: HttpRequestOptions = {
 		method: "POST",
 		hostname: target.address,
@@ -86,22 +211,24 @@ async function postJson(model: ModelEntry, body: object, signal: AbortSignal): P
 		path: `${url.pathname}${url.search}`,
 		family: target.family,
 		signal,
-		headers: {
-			Host: url.host,
-			"Content-Type": "application/json",
-			"Content-Length": payload.length,
-			...(model.apiKey ? { Authorization: `Bearer ${model.apiKey}` } : {}),
-		},
+		headers,
 	};
+	const hostName = bareHost(url.hostname);
 	const secure: HttpsRequestOptions = {
 		...common,
-		servername: bareHost(url.hostname),
+		...(!isIP(hostName) ? { servername: hostName } : {}),
 		...(model.caCertPem ? { ca: model.caCertPem } : {}),
 	};
-	return new Promise<unknown>((resolve, reject) => {
+	return new Promise<{ status: number; resolvedUrl: string; data: unknown }>((resolve, reject) => {
 		const request = url.protocol === "https:" ? httpsRequest(secure) : httpRequest(common);
-		const fail = (error: unknown): void =>
-			reject(error instanceof Error && error.name === "AbortError" ? error : new Error("Private model request failed"));
+		const fail = (error: unknown): void => {
+			if (error instanceof Error && error.name === "AbortError") {
+				reject(error);
+				return;
+			}
+			const detail = redactSecret(error instanceof Error ? error.message : "connection failed", model.apiKey);
+			reject(new Error(`Model request failed: ${detail}`));
+		};
 		request.once("error", fail);
 		request.once("response", (response) => {
 			const chunks: Buffer[] = [];
@@ -113,19 +240,70 @@ async function postJson(model: ModelEntry, body: object, signal: AbortSignal): P
 			});
 			response.once("error", fail);
 			response.once("end", () => {
-				if (response.statusCode !== 200) {
-					reject(new Error(`Private model HTTP ${response.statusCode ?? 0}`));
+				const rawText = Buffer.concat(chunks).toString("utf8");
+				const status = response.statusCode ?? 0;
+				if (status < 200 || status >= 300) {
+					reject(new ModelHttpError(status, redactSecret(summarizeErrorBody(rawText), model.apiKey)));
 					return;
 				}
 				try {
-					resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown);
+					resolve({ status, resolvedUrl: url.toString(), data: JSON.parse(rawText) as unknown });
 				} catch {
-					reject(new Error("Private model returned invalid JSON"));
+					reject(new Error("Model returned invalid JSON"));
 				}
 			});
 		});
 		request.end(payload);
 	});
+}
+
+/** Probe reachability and API key validity against any custom OpenAI-compatible model endpoint. */
+export async function testModelConnection(model: ModelEntry, signal?: AbortSignal): Promise<ModelConnectionResult> {
+	const started = Date.now();
+	let resolvedUrl = model.baseUrl;
+	try {
+		resolvedUrl = resolveCompletionUrl(model.baseUrl, model.urlMode).toString();
+	} catch (error) {
+		return {
+			ok: false,
+			status: 0,
+			latencyMs: Date.now() - started,
+			resolvedUrl,
+			error: error instanceof Error ? error.message : "Invalid model URL",
+		};
+	}
+	const timeoutSignal = signal
+		? AbortSignal.any([signal, AbortSignal.timeout(model.timeoutMs ?? 15_000)])
+		: AbortSignal.timeout(model.timeoutMs ?? 15_000);
+	try {
+		const reply = await postJson(
+			model,
+			{
+				model: model.modelId,
+				messages: [{ role: "user", content: "Reply with OK" }],
+				temperature: 0,
+				max_tokens: 16,
+			},
+			timeoutSignal,
+		);
+		const text = extractMessageText(reply.data);
+		const safePreview = text ? redactSecret(text.trim(), model.apiKey).slice(0, 120) : undefined;
+		return {
+			ok: true,
+			status: reply.status,
+			latencyMs: Date.now() - started,
+			resolvedUrl: reply.resolvedUrl,
+			...(safePreview ? { preview: safePreview } : {}),
+		};
+	} catch (error) {
+		return {
+			ok: false,
+			status: error instanceof ModelHttpError ? error.status : 0,
+			latencyMs: Date.now() - started,
+			resolvedUrl,
+			error: redactSecret(error instanceof Error ? error.message : "Connectivity check failed", model.apiKey),
+		};
+	}
 }
 
 export class LlmClient implements StructuredLlm {
@@ -150,32 +328,46 @@ export class LlmClient implements StructuredLlm {
 			? AbortSignal.any([options.signal, AbortSignal.timeout(model.timeoutMs ?? 30_000)])
 			: AbortSignal.timeout(model.timeoutMs ?? 30_000);
 		let failure = "";
+		let useResponseFormat = true;
 		for (let attempt = 0; attempt < 3; attempt++) {
 			signal.throwIfAborted();
-			const reply = await postJson(
-				model,
-				{
-					model: model.modelId,
-					messages: [
-						{
-							role: "system",
-							content: `${systemPrompt}${failure ? `\nYour prior JSON failed validation: ${failure}. Return one corrected JSON object, no prose.` : ""}`,
-						},
-						{ role: "user", content: userPrompt },
-					],
-					response_format: { type: "json_object" },
-					temperature: 0,
-					max_tokens: maxTokens,
-				},
-				signal,
-			);
-			const raw = replySchema.safeParse(reply);
-			let value: unknown;
+			const body = {
+				model: model.modelId,
+				messages: [
+					{
+						role: "system",
+						content: `${systemPrompt}${failure ? `\nYour prior JSON failed validation: ${failure}. Return one corrected JSON object, no prose.` : ""}`,
+					},
+					{ role: "user", content: userPrompt },
+				],
+				...(useResponseFormat ? { response_format: { type: "json_object" } } : {}),
+				temperature: 0,
+				max_tokens: maxTokens,
+			};
+			let replyData: unknown;
 			try {
-				value = raw.success ? (JSON.parse(raw.data.choices[0]?.message.content ?? "") as unknown) : undefined;
-			} catch {
-				value = undefined;
+				replyData = (await postJson(model, body, signal)).data;
+			} catch (error) {
+				if (useResponseFormat && error instanceof ModelHttpError && error.status === 400) {
+					useResponseFormat = false;
+					replyData = (
+						await postJson(
+							model,
+							{
+								model: model.modelId,
+								messages: body.messages,
+								temperature: 0,
+								max_tokens: maxTokens,
+							},
+							signal,
+						)
+					).data;
+				} else {
+					throw error;
+				}
 			}
+			const rawText = extractMessageText(replyData);
+			const value = rawText ? parseJsonReply(rawText) : undefined;
 			const checked = schema.safeParse(value);
 			if (checked.success) return checked.data;
 			failure = checked.error.issues

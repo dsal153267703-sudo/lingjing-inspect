@@ -1,15 +1,11 @@
 package collector
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"unicode/utf8"
@@ -21,31 +17,45 @@ import (
 // host source is fixed in this package or in executor; callers cannot provide
 // a directory, address, command or process argument.
 func Collect(ctx context.Context, scopes []string) ([]Component, error) {
-	if len(scopes) == 0 || len(scopes) > 5 {
+	if len(scopes) == 0 || len(scopes) > 8 {
 		return nil, errors.New("invalid SBOM scope count")
 	}
+	allowedScopes := map[string]bool{
+		"os_pkg": true, "middleware_runtime": true, "java_jar": true,
+		"python_pip": true, "node_npm": true, "web_frameworks": true,
+		"os_config": true, "ports_procs": true,
+	}
 	seen := map[string]bool{}
-	var all []Component
 	for _, scope := range scopes {
+		if !allowedScopes[scope] {
+			return nil, errors.New("unknown SBOM scope")
+		}
 		if seen[scope] {
 			return nil, errors.New("duplicate SBOM scope")
 		}
 		seen[scope] = true
+	}
+	var all []Component
+	for _, scope := range scopes {
 		var part []Component
 		var err error
 		switch scope {
 		case "os_pkg":
 			part, err = collectOS(ctx)
+		case "middleware_runtime":
+			part, err = collectMiddlewareAndRuntime(ctx)
 		case "java_jar":
-			part, err = collectJAR(ctx)
+			part, err = collectJavaEnhanced(ctx)
 		case "python_pip":
-			part, err = collectPip(ctx)
+			part, err = collectPythonEnhanced(ctx)
 		case "node_npm":
-			part, err = collectNPM(ctx)
+			part, err = collectNodeEnhanced(ctx)
+		case "web_frameworks":
+			part, err = collectWebFrameworks(ctx)
+		case "os_config":
+			part, err = collectOSConfigBaseline(ctx)
 		case "ports_procs":
 			part, err = collectPorts(ctx)
-		default:
-			return nil, errors.New("unknown SBOM scope")
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", scope, err)
@@ -156,63 +166,6 @@ func parseWindowsServices(data []byte) []Component {
 	return result
 }
 
-func collectPip(ctx context.Context) ([]Component, error) {
-	if runtime.GOOS != "linux" {
-		return nil, nil
-	}
-	data, err := executor.Execute(ctx, "readonly_cmd", "python-packages", 30000)
-	if err != nil {
-		return nil, err
-	}
-	var rows []struct {
-		Name    string `json:"name"`
-		Version string `json:"version"`
-	}
-	if err = json.Unmarshal(data, &rows); err != nil {
-		return nil, err
-	}
-	if len(rows) > 250000 {
-		return nil, errors.New("pip package limit exceeded")
-	}
-	result := make([]Component, 0, len(rows))
-	for _, row := range rows {
-		if row.Name == "" || row.Version == "" {
-			return nil, errors.New("invalid pip package row")
-		}
-		result = append(result, Component{Ecosystem: "pypi", Name: row.Name, Version: row.Version})
-	}
-	return result, nil
-}
-
-func collectNPM(ctx context.Context) ([]Component, error) {
-	if runtime.GOOS != "linux" {
-		return nil, nil
-	}
-	data, err := executor.Execute(ctx, "readonly_cmd", "npm-global", 30000)
-	if err != nil {
-		return nil, err
-	}
-	var root struct {
-		Dependencies map[string]struct {
-			Version string `json:"version"`
-		} `json:"dependencies"`
-	}
-	if err = json.Unmarshal(data, &root); err != nil {
-		return nil, err
-	}
-	if len(root.Dependencies) > 250000 {
-		return nil, errors.New("npm package limit exceeded")
-	}
-	result := make([]Component, 0, len(root.Dependencies))
-	for name, item := range root.Dependencies {
-		if name == "" || item.Version == "" {
-			return nil, errors.New("invalid npm global package")
-		}
-		result = append(result, Component{Ecosystem: "npm", Name: name, Version: item.Version})
-	}
-	return result, nil
-}
-
 func collectPorts(ctx context.Context) ([]Component, error) {
 	data, err := executor.Execute(ctx, "port_probe", "listening-ports", 15000)
 	if err != nil {
@@ -244,80 +197,4 @@ func parseListeningPorts(data []byte) []Component {
 		}
 	}
 	return result
-}
-
-func collectJAR(ctx context.Context) ([]Component, error) {
-	var roots []string
-	if runtime.GOOS == "windows" {
-		for _, key := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
-			if dir := os.Getenv(key); dir != "" {
-				roots = append(roots, dir)
-			}
-		}
-	} else {
-		roots = []string{"/usr/share/java", "/opt"}
-	}
-	const maxFiles = 10000
-	count := 0
-	var result []Component
-	for _, root := range roots {
-		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			count++
-			if count > maxFiles {
-				return errors.New("JAR discovery limit exceeded")
-			}
-			if d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".jar") {
-				return nil
-			}
-			pieces, err := readJAR(path)
-			if err != nil {
-				return fmt.Errorf("%s: %w", path, err)
-			}
-			result = append(result, pieces...)
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	return result, nil
-}
-
-func readJAR(path string) ([]Component, error) {
-	z, err := zip.OpenReader(path)
-	if err != nil {
-		return nil, err
-	}
-	defer z.Close()
-	for _, entry := range z.File {
-		if !strings.EqualFold(entry.Name, "META-INF/MANIFEST.MF") {
-			continue
-		}
-		if entry.UncompressedSize64 > 1<<20 {
-			return nil, errors.New("JAR manifest too large")
-		}
-		r, err := entry.Open()
-		if err != nil {
-			return nil, err
-		}
-		pieces, parseErr := ParseJARManifest(io.LimitReader(r, 1<<20+1))
-		closeErr := r.Close()
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		return pieces, nil
-	}
-	return nil, nil
 }

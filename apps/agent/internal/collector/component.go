@@ -3,11 +3,12 @@
 // execute package scripts or send results over the network.
 package collector
 
-// Component is an observed package coordinate, not an assessment that a host
-// is affected by a vulnerability. Architecture is empty when not declared.
+// Component is an observed package, middleware, runtime, or framework coordinate,
+// not an assessment that a host is affected by a vulnerability.
 type Component struct {
 	Ecosystem    string
 	Name         string
 	Version      string
 	Architecture string
+	InstallPath  string `json:"InstallPath,omitempty"`
 }

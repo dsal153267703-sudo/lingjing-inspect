@@ -113,61 +113,64 @@ export class AgentExitAuth {
 		if (!authorization || authorization.agentId !== agentId) return denied("Invalid exit authorization");
 		const agent = this.#store.getAgent(agentId);
 		if (!agent) return denied("Agent is not registered");
-		const secret = this.#store.decryptDeviceSecret(agentId);
-		if (!secret || secret.length !== 32) return denied("Device secret is unavailable");
-		const result = this.#store.verifyExitCode(authorization.id, frame.code);
-		if (!result.ok) {
-			if (authorization.status === "pending" && (result.status === "pending" || result.status === "locked")) {
-				this.#store.appendAudit({
-					agentId,
-					hostname: agent.hostname,
-					eventType: "exit_code_wrong",
-					severity: result.status === "locked" ? "critical" : "high",
-					detailJson: JSON.stringify({
-						authId: authorization.id,
-						attempts: result.attempts,
-						locked: result.status === "locked",
-					}),
-					occurredAt: Date.now(),
-				});
-			}
-			if (result.status === "locked") return denied("Exit code locked after five failures");
-			if (result.status === "expired") return denied("Exit authorization expired");
-			return denied("Invalid exit code or authorization");
-		}
-		const expiresAt = Date.now() + 60_000;
-		const nonce = randomBytes(16).toString("hex");
-		const exitPermit: ExitPermit = {
-			agentId,
-			authId: authorization.id,
-			expiresAt,
-			nonce,
-			signature: createHmac("sha256", secret)
-				.update(`EXIT_PERMIT|${agentId}|${authorization.id}|${expiresAt}|${nonce}`)
-				.digest("hex"),
-		};
-		if (!this.#store.updateAgent(agentId, { protectionState: "exit_authorized" })) {
-			return denied("Could not update agent protection state");
+		const secret = this.#store.decryptGuardSecret(agentId);
+		if (!secret || secret.length !== 32) {
+			secret?.fill(0);
+			return denied("Guard secret is unavailable");
 		}
 		try {
+			const result = this.#store.verifyExitCode(authorization.id, frame.code);
+			if (!result.ok) {
+				if (authorization.status === "pending" && (result.status === "pending" || result.status === "locked")) {
+					this.#store.appendAudit({
+						agentId,
+						hostname: agent.hostname,
+						eventType: "exit_code_wrong",
+						severity: result.status === "locked" ? "critical" : "high",
+						detailJson: JSON.stringify({
+							authId: authorization.id,
+							attempts: result.attempts,
+							locked: result.status === "locked",
+						}),
+						occurredAt: Date.now(),
+					});
+				}
+				if (result.status === "locked") return denied("Exit code locked after five failures");
+				if (result.status === "expired") return denied("Exit authorization expired");
+				return denied("Invalid exit code or authorization");
+			}
+			const expiresAt = Date.now() + 60_000;
+			const nonce = randomBytes(16).toString("hex");
+			const exitPermit: ExitPermit = {
+				agentId,
+				authId: authorization.id,
+				expiresAt,
+				nonce,
+				signature: createHmac("sha256", secret)
+					.update(`EXIT_PERMIT|${agentId}|${authorization.id}|${expiresAt}|${nonce}`)
+					.digest("hex"),
+			};
+			// A permit delivered to the Agent is not proof that its independent Guard
+			// consumed it. Keep the endpoint protected until a Guard-v2 signed WAL ack.
 			this.#store.appendAudit({
 				agentId,
 				hostname: agent.hostname,
-				eventType: "exit_authorized",
+				eventType: "exit_permit_issued",
 				severity: "info",
 				detailJson: JSON.stringify({
 					authId: authorization.id,
 					approvedBy: authorization.approvedBy,
 					reason: authorization.reason,
 					permitNonce: nonce,
+					bootId: agent.lastBootId,
+					expiresAt,
 				}),
 				occurredAt: Date.now(),
 			});
-		} catch (error) {
-			this.#store.updateAgent(agentId, { protectionState: "protected" });
-			throw error;
+			return { t: "exit_approved", reqId: frame.reqId, exitPermit };
+		} finally {
+			secret.fill(0);
 		}
-		return { t: "exit_approved", reqId: frame.reqId, exitPermit };
 	}
 
 	calculateOffline(input: OfflineExitRequest): OfflineExitCode {
@@ -178,28 +181,32 @@ export class AgentExitAuth {
 		}
 		const agent = this.#store.getAgent(agentId);
 		if (!agent) throw new Error("Agent is not registered");
-		const secret = this.#store.decryptDeviceSecret(agentId);
-		if (!secret) throw new Error("Device secret is unavailable");
-		const now = Date.now();
-		const window = Math.floor(now / 300_000);
-		const expiresAt = (window + 2) * 300_000;
-		const code = calculateOfflineCode(secret, agentId, challenge, window);
-		this.#store.appendAudit({
-			agentId,
-			hostname: agent.hostname,
-			eventType: "exit_authorized",
-			severity: "info",
-			detailJson: JSON.stringify({
-				phase: "offline_code_issued",
-				mode: "offline_challenge",
-				challenge,
-				approvedBy,
-				reason,
-				window,
-			}),
-			occurredAt: now,
-		});
-		return { agentId, challenge, code, window, expiresAt };
+		const secret = this.#store.decryptGuardSecret(agentId);
+		if (!secret) throw new Error("Guard secret is unavailable");
+		try {
+			const now = Date.now();
+			const window = Math.floor(now / 300_000);
+			const expiresAt = (window + 2) * 300_000;
+			const code = calculateOfflineCode(secret, agentId, challenge, window);
+			this.#store.appendAudit({
+				agentId,
+				hostname: agent.hostname,
+				eventType: "exit_authorized",
+				severity: "info",
+				detailJson: JSON.stringify({
+					phase: "offline_code_issued",
+					mode: "offline_challenge",
+					challenge,
+					approvedBy,
+					reason,
+					window,
+				}),
+				occurredAt: now,
+			});
+			return { agentId, challenge, code, window, expiresAt };
+		} finally {
+			secret.fill(0);
+		}
 	}
 
 	listAuthorizations(agentId: string, options: Page = {}): Authorization[] {

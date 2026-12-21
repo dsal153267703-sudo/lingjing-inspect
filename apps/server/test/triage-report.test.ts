@@ -2,7 +2,13 @@ import { randomBytes } from "node:crypto";
 import ExcelJS from "exceljs";
 import { describe, expect, it, vi } from "vitest";
 import { createAgentStore } from "../src/agent-store.js";
-import { archiveInspectionSummary, exportInspectionLedger } from "../src/agents/report-exporter.js";
+import { parseNoticeDocument } from "../src/agents/notice-parser.js";
+import {
+	archiveInspectionSummary,
+	exportInspectionLedger,
+	exportReportAsDocx,
+	exportReportAsXlsx,
+} from "../src/agents/report-exporter.js";
 import { finalizeTriage, triageCampaign } from "../src/agents/triage-engine.js";
 import { openDatabase } from "../src/db.js";
 import { createInspectionStore, hashFillToken, type InspectionResult } from "../src/inspection-store.js";
@@ -124,6 +130,73 @@ function result(
 }
 
 describe("unified-db triage and report", () => {
+	it("rejects merged-result persistence when authority changes during AI triage", async () => {
+		const f = fixture();
+		try {
+			result(f, "owner_manual", "clear", "Owner says clear");
+			let releaseReview = (): void => undefined;
+			const reviewGate = new Promise<void>((done) => {
+				releaseReview = done;
+			});
+			let started = false;
+			let authorized = true;
+			const input = {
+				campaignId: f.campaign.id,
+				inspection: f.inspection,
+				inventory: f.inventory,
+				review: async () => {
+					started = true;
+					await reviewGate;
+					return { flag: "pending" as const, reason: "Human review required", confidence: 0.5 };
+				},
+				authorizeSystem: (systemId: string) => {
+					if (!authorized || systemId !== f.system.id) throw new Error("authorization revoked");
+				},
+			};
+			const pending = triageCampaign(input);
+			expect(started).toBe(true);
+			authorized = false;
+			releaseReview();
+			await expect(pending).rejects.toThrow("authorization revoked");
+			expect(f.inspection.listResults(f.campaign.id).filter((row) => row.source_type === "merged")).toEqual([]);
+		} finally {
+			f.db.close();
+		}
+	});
+	it("rejects report archive when authority changes during AI narration", async () => {
+		const f = fixture();
+		try {
+			let releaseNarrator = (): void => undefined;
+			const narratorGate = new Promise<void>((done) => {
+				releaseNarrator = done;
+			});
+			let started = false;
+			let authorized = true;
+			const input = {
+				campaignId: f.campaign.id,
+				inspection: f.inspection,
+				inventory: f.inventory,
+				reports: f.reports,
+				createdBy: "revoked_user",
+				reporter: async () => {
+					started = true;
+					await narratorGate;
+					return { summary: "Review findings", limitations: "Human confirmation required" };
+				},
+				authorizeBeforePersist: () => {
+					if (!authorized) throw new Error("authorization revoked");
+				},
+			};
+			const pending = archiveInspectionSummary(input);
+			expect(started).toBe(true);
+			authorized = false;
+			releaseNarrator();
+			await expect(pending).rejects.toThrow("authorization revoked");
+			expect(f.reports.list()).toEqual([]);
+		} finally {
+			f.db.close();
+		}
+	});
 	it("marks owner-clear/agent-hit as suspected_fn and does not let AI erase exact contradiction", async () => {
 		const f = fixture();
 		try {
@@ -293,6 +366,96 @@ describe("unified-db triage and report", () => {
 				).id,
 			).toBe(draft.id);
 			expect(f.reports.listByCampaign(f.campaign.id)).toHaveLength(1);
+		} finally {
+			f.db.close();
+		}
+	});
+
+	it("exports inspection reports as valid Word (.docx) documents and multi-sheet Excel (.xlsx) workbooks", async () => {
+		const f = fixture();
+		try {
+			f.inventory.createAsset({
+				systemId: f.system.id,
+				agentId: f.agent.id,
+				hostIp: "10.88.1.20",
+				hostname: "host-1",
+				osType: "linux",
+				osArch: "amd64",
+			});
+			const comp = f.inventory.createComponent({
+				systemId: f.system.id,
+				agentId: f.agent.id,
+				source: "agent_jar",
+				ecosystem: "maven",
+				name: "apache-tomcat",
+				version: "9.0.80",
+				purl: "pkg:maven/org.apache.tomcat/apache-tomcat@9.0.80",
+			});
+			f.inspection.impactMatches.create({
+				id: "match-docx-1",
+				campaign_id: f.campaign.id,
+				system_id: f.system.id,
+				match_mode: "deterministic_sbom",
+				confidence: 0.96,
+				matched_components: JSON.stringify([
+					{ id: comp.id, name: "apache-tomcat", version: "9.0.80", versionConstraint: "<9.0.85" },
+				]),
+				reason: "命中通告组件规则：apache-tomcat (<9.0.85)",
+				operator_decision: "confirmed_in",
+				updated_at: Date.now(),
+			});
+			result(f, "agent_auto", "hit", "Tomcat 9.0.80 detected");
+			const merged = (
+				await triageCampaign({ campaignId: f.campaign.id, inspection: f.inspection, inventory: f.inventory })
+			)[0];
+			if (!merged) throw new Error("Missing triage row");
+			await finalizeTriage({ inspection: f.inspection, resultId: merged.id, verdict: "hit", reviewer: "admin" });
+
+			const report = await archiveInspectionSummary({
+				campaignId: f.campaign.id,
+				inspection: f.inspection,
+				inventory: f.inventory,
+				agents: f.agents,
+				reports: f.reports,
+				createdBy: "admin",
+			});
+			const exportInput = {
+				id: report.id,
+				title: report.title,
+				markdownContent: report.markdown_content,
+				createdBy: report.created_by,
+				createdAt: report.created_at,
+			};
+
+			// 1. Word (.docx) round-trip verification via real OOXML docx parser (mammoth)
+			const docxBytes = exportReportAsDocx(exportInput);
+			expect(docxBytes.subarray(0, 2).toString("ascii")).toBe("PK");
+			const parsedDocx = await parseNoticeDocument({ filename: "report.docx", data: docxBytes });
+			expect(parsedDocx.format).toBe("docx");
+			expect(parsedDocx.text).toContain("10.88.1.20");
+			expect(parsedDocx.text).toContain("Kylin V10");
+			expect(parsedDocx.text).toContain("中间件 Apache Tomcat");
+			expect(parsedDocx.text).toContain("组件：apache-tomcat｜问题版本：9.0.80");
+			expect(parsedDocx.text).toContain("<9.0.85");
+			expect(parsedDocx.text).not.toContain("&lt;9.0.85");
+
+			// 2. Excel (.xlsx) multi-sheet verification via ExcelJS
+			const xlsxBytes = await exportReportAsXlsx(exportInput);
+			expect(xlsxBytes.subarray(0, 2).toString("ascii")).toBe("PK");
+			const wb = new ExcelJS.Workbook();
+			await wb.xlsx.load(xlsxBytes as unknown as ArrayBuffer);
+			expect(wb.worksheets[0]?.name).toBe("报告概览与正文");
+			expect(wb.worksheets.length).toBeGreaterThanOrEqual(2);
+			const hostSheet = wb.worksheets.find((sheet) => sheet.name.includes("受影响主机环境"));
+			expect(hostSheet).toBeDefined();
+			const sheetCells: string[] = [];
+			hostSheet?.eachRow((row) => {
+				row.eachCell((cell) => sheetCells.push(String(cell.value ?? "")));
+			});
+			const joined = sheetCells.join(" | ");
+			expect(joined).toContain("10.88.1.20");
+			expect(joined).toContain("组件：apache-tomcat｜问题版本：9.0.80");
+			expect(joined).toContain("'=DANGEROUS() Portal");
 		} finally {
 			f.db.close();
 		}

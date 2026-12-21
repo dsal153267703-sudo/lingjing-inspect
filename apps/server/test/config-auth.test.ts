@@ -1,5 +1,6 @@
 import { createHash, X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -19,7 +20,7 @@ import {
 } from "../src/auth.js";
 import { ensureMasterKey, ensureTls, generateSelfSignedCertificate, parseServerConfig } from "../src/config.js";
 
-const testRoot = "I:\\哨兵改\\_preflight\\step3-base-tests";
+const testRoot = join(tmpdir(), "lingjing-config-auth-tests");
 
 function withPrivateDir(check: (directory: string) => void): void {
 	mkdirSync(testRoot, { recursive: true });
@@ -51,11 +52,19 @@ describe("offline manager configuration", () => {
 			gateToken: "knownGate_123",
 			check: true,
 		});
-		expect(parseServerConfig(["--no-gate", "--no-tls"], { SENTINEL_OFFLINE: "0" })).toMatchObject({
+		expect(
+			parseServerConfig(["--no-gate", "--no-tls"], { SENTINEL_OFFLINE: "0", SENTINEL_HOST: "127.0.0.1" }),
+		).toMatchObject({
 			gateToken: null,
+			host: "127.0.0.1",
 			tls: false,
 			offline: false,
 		});
+		expect(() => parseServerConfig(["--no-tls"], {})).toThrow(/explicit loopback/);
+		expect(() => parseServerConfig(["--no-tls"], { SENTINEL_HOST: "0.0.0.0" })).toThrow(/explicit loopback/);
+		expect(() => parseServerConfig(["--no-tls"], { SENTINEL_HOST: "192.168.1.8" })).toThrow(/explicit loopback/);
+		expect(parseServerConfig(["--no-tls"], { SENTINEL_HOST: "::1" }).host).toBe("::1");
+		expect(parseServerConfig(["--no-tls"], { SENTINEL_HOST: "localhost" }).host).toBe("localhost");
 		expect(() => parseServerConfig(["--gateway-port", "7777"])).toThrow(/differ/);
 		expect(() => parseServerConfig(["--gateway-port", "8443", "--no-tls"])).toThrow(/requires TLS/);
 		expect(() => parseServerConfig(["--port", "0"])).toThrow(/Invalid port/);
@@ -67,7 +76,7 @@ describe("offline manager configuration", () => {
 		withPrivateDir((directory) => {
 			const first = ensureTls(directory);
 			const certificate = new X509Certificate(first.cert);
-			expect(certificate.subject).toContain("SentinelInspect manager");
+			expect(certificate.subject).toContain("LingJing Inspect manager");
 			expect(certificate.subjectAltName).toContain("DNS:localhost");
 			expect(certificate.verify(certificate.publicKey)).toBe(true);
 			expect(first.certPin).toBe(createHash("sha256").update(certificate.raw).digest("hex"));

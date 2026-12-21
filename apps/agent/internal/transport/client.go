@@ -4,10 +4,8 @@ package transport
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -34,23 +32,31 @@ type Outbound struct {
 	Receipt chan<- error
 }
 type sessionWriter func(context.Context, any) error
+type AuditSnapshot interface {
+	Count() int
+	Signature() string
+	Batch(after, maxEvents, maxBytes int) ([]protocol.PendingAudit, error)
+	Close() error
+}
 
 // Client never constructs a command or writes host files. Handle receives only
 // validated manager frames and returns typed upstream frames for transmission.
 type Client struct {
-	URL                  string
-	Token                string
-	CertPin              string         // lower-case SHA-256 of the leaf certificate's raw DER bytes
-	ExpectedDeviceSecret []byte         // optional trusted-enrollment key; welcome may confirm it, never rotate it
-	RootCAs              *x509.CertPool // optional private trust roots, primarily for tests
-	Hello                func() (protocol.Hello, error)
-	Handle               func(context.Context, any) ([]any, error)
-	HeartbeatInterval    time.Duration // zero means 10 seconds
-	GuardAlive           func() bool   // when set, a failed local guard pulse fails the session closed
-	OnError              func(error)
-	Outgoing             <-chan Outbound
-	activeMu             sync.RWMutex
-	active               sessionWriter
+	URL               string
+	Token             string
+	CertPin           string         // lower-case SHA-256 of the leaf certificate's raw DER bytes
+	RootCAs           *x509.CertPool // optional private trust roots, primarily for tests
+	Hello             func() (protocol.Hello, error)
+	AuditSnapshot     func() (AuditSnapshot, error) // v2 replay source, verified from local WAL
+	Handle            func(context.Context, any) ([]any, error)
+	HeartbeatInterval time.Duration // zero means 10 seconds
+	ReadTimeout       time.Duration // zero means max(3*interval, 30s) when interval>=1s, else 5s
+	GuardAlive        func() bool   // when set, a failed local guard pulse fails the session closed
+	OnError           func(error)
+	Outgoing          <-chan Outbound
+	activeMu          sync.RWMutex
+	active            sessionWriter
+	lastConnectedAt   time.Time
 }
 
 func (c *Client) Connected() bool {
@@ -89,9 +95,6 @@ func (c *Client) Validate() error {
 	if !pinPattern.MatchString(c.CertPin) {
 		return errors.New("invalid TLS certificate pin")
 	}
-	if c.ExpectedDeviceSecret != nil && len(c.ExpectedDeviceSecret) != 32 {
-		return errors.New("invalid expected device secret")
-	}
 	if c.Hello == nil {
 		return errors.New("missing hello source")
 	}
@@ -104,6 +107,20 @@ func (c *Client) interval() time.Duration {
 	}
 	return 10 * time.Second
 }
+func (c *Client) readTimeout() time.Duration {
+	if c.ReadTimeout > 0 {
+		return c.ReadTimeout
+	}
+	iv := c.interval()
+	if iv < time.Second {
+		return 5 * time.Second
+	}
+	timeout := 3 * iv
+	if timeout < 30*time.Second {
+		return 30 * time.Second
+	}
+	return timeout
+}
 func (c *Client) report(err error) {
 	if err != nil && c.OnError != nil {
 		c.OnError(err)
@@ -111,20 +128,31 @@ func (c *Client) report(err error) {
 }
 
 // Run reconnects after every failed session until the caller cancels it. The
-// delay grows from 1 to 60 seconds and includes jitter to avoid synchronized
-// reconnect storms across many hosts.
+// delay resets to 1 second after any healthy session (so brief network blips or
+// manager restarts recover well inside the 30s heartbeat timeout) and grows up
+// to 15 seconds with jitter during extended outages or post-reboot warm-up.
 func (c *Client) Run(ctx context.Context) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	const maxReconnectDelay = 15 * time.Second
 	delay := time.Second
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
+		c.activeMu.Lock()
+		c.lastConnectedAt = time.Time{}
+		c.activeMu.Unlock()
 		err := c.RunOnce(ctx)
 		if ctx.Err() != nil {
 			return nil
+		}
+		c.activeMu.RLock()
+		connectedAt := c.lastConnectedAt
+		c.activeMu.RUnlock()
+		if !connectedAt.IsZero() && time.Since(connectedAt) >= c.interval() {
+			delay = time.Second
 		}
 		c.report(err)
 		pause := delay + time.Duration(rand.Int63n(int64(delay/4)+1))
@@ -135,10 +163,10 @@ func (c *Client) Run(ctx context.Context) error {
 			return nil
 		case <-timer.C:
 		}
-		if delay < 60*time.Second {
+		if delay < maxReconnectDelay {
 			delay *= 2
-			if delay > 60*time.Second {
-				delay = 60 * time.Second
+			if delay > maxReconnectDelay {
+				delay = maxReconnectDelay
 			}
 		}
 	}
@@ -219,21 +247,30 @@ func (c *Client) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if hello.SyncVersion == 2 {
+		ack, ok := frame.(protocol.AuditAck)
+		if !ok {
+			return errors.New("v2 WAL sync requires an acknowledged manager cursor")
+		}
+		frame, err = c.replayWAL(sessionCtx, conn, write, hello, ack)
+		if err != nil {
+			return err
+		}
+	}
 	welcome, ok := frame.(protocol.Welcome)
 	if !ok || welcome.AgentID != hello.AgentID {
 		return errors.New("manager welcome identity mismatch")
 	}
-	if welcome.DeviceSecret != "" {
-		provided, err := base64.StdEncoding.DecodeString(welcome.DeviceSecret)
-		if err != nil || len(c.ExpectedDeviceSecret) != 32 || subtle.ConstantTimeCompare(provided, c.ExpectedDeviceSecret) != 1 {
-			return errors.New("manager device secret mismatch; refusing silent key rotation")
-		}
-	}
-	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+	readTimeout := c.readTimeout()
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+	if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 		return err
 	}
 	c.activeMu.Lock()
 	c.active = write
+	c.lastConnectedAt = time.Now()
 	c.activeMu.Unlock()
 	defer func() { c.activeMu.Lock(); c.active = nil; c.activeMu.Unlock() }()
 	stop := make(chan struct{})
@@ -259,6 +296,15 @@ func (c *Client) RunOnce(ctx context.Context) error {
 				runtime.ReadMemStats(&mem)
 				if err := write(sessionCtx, protocol.HB{T: "hb", GuardAlive: true, CPUPct: 0, MemMB: float64(mem.Alloc) / (1024 * 1024), TS: time.Now().UnixMilli()}); err != nil {
 					c.report(err)
+					_ = conn.Close()
+					return
+				}
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				pingErr := conn.WriteMessage(websocket.PingMessage, nil)
+				writeMu.Unlock()
+				if pingErr != nil {
+					c.report(pingErr)
 					_ = conn.Close()
 					return
 				}
@@ -291,8 +337,18 @@ func (c *Client) RunOnce(ctx context.Context) error {
 			}
 		}
 	}()
-	defer func() { close(stop); wg.Wait() }()
+	taskSem := make(chan struct{}, 2)
+	taskErrCh := make(chan error, 1)
+	defer func() { stopSession(); close(stop); wg.Wait() }()
 	for {
+		select {
+		case taskErr := <-taskErrCh:
+			return taskErr
+		default:
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+			return err
+		}
 		mt, data, err = conn.ReadMessage()
 		if err != nil {
 			return err
@@ -307,14 +363,144 @@ func (c *Client) RunOnce(ctx context.Context) error {
 		if c.Handle == nil {
 			continue
 		}
-		outputs, err := c.Handle(sessionCtx, frame)
-		if err != nil {
-			return err
-		}
-		for _, out := range outputs {
-			if err := write(sessionCtx, out); err != nil {
+		switch frame.(type) {
+		case protocol.SBOMCollect, protocol.ReadOnlyProbe:
+			// Run potentially long-running read-only scans off the read loop so
+			// Pong frames and exit-authorization messages remain timely.
+			select {
+			case taskSem <- struct{}{}:
+			case <-sessionCtx.Done():
+				return sessionCtx.Err()
+			}
+			wg.Add(1)
+			go func(f any) {
+				defer wg.Done()
+				defer func() { <-taskSem }()
+				outputs, handleErr := c.Handle(sessionCtx, f)
+				if handleErr != nil {
+					select {
+					case taskErrCh <- handleErr:
+					default:
+					}
+					_ = conn.Close()
+					return
+				}
+				for _, out := range outputs {
+					if writeErr := write(sessionCtx, out); writeErr != nil {
+						select {
+						case taskErrCh <- writeErr:
+						default:
+						}
+						_ = conn.Close()
+						return
+					}
+				}
+			}(frame)
+		default:
+			outputs, err := c.Handle(sessionCtx, frame)
+			if err != nil {
 				return err
+			}
+			for _, out := range outputs {
+				if err := write(sessionCtx, out); err != nil {
+					return err
+				}
 			}
 		}
 	}
+}
+
+// replayWAL treats the manager's durable cursor as an acknowledgement, not a
+// request to truncate the local append-only log. Losing an ACK only resends
+// immutable events; no unconfirmed event is discarded.
+func (c *Client) replayWAL(
+	ctx context.Context, conn *websocket.Conn, write sessionWriter,
+	hello protocol.Hello, initial protocol.AuditAck,
+) (any, error) {
+	if hello.WalTip == nil || c.AuditSnapshot == nil {
+		return nil, errors.New("v2 WAL source unavailable")
+	}
+	snapshot, err := c.AuditSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	tip := *hello.WalTip
+	if snapshot.Count() < tip.Sequence || tip.Sequence < 1 {
+		return nil, errors.New("local WAL changed after v2 hello")
+	}
+	last, err := snapshot.Batch(tip.Sequence-1, 1, protocol.MaxAuditBatchBytes-512)
+	if err != nil || len(last) != 1 || last[0].Signature != tip.Signature {
+		return nil, errors.New("local WAL tip changed after v2 hello")
+	}
+	anchorSignature := ""
+	if initial.Sequence > 0 && initial.Sequence <= tip.Sequence {
+		anchor, err := snapshot.Batch(initial.Sequence-1, 1, protocol.MaxAuditBatchBytes-512)
+		if err != nil || len(anchor) != 1 {
+			return nil, errors.New("unable to verify manager WAL cursor")
+		}
+		anchorSignature = anchor[0].Signature
+	}
+	if initial.Sequence < 0 || initial.Sequence > tip.Sequence ||
+		(initial.Sequence == 0 && initial.Signature != "") ||
+		(initial.Sequence > 0 && anchorSignature != initial.Signature) {
+		return nil, errors.New("manager WAL cursor does not match local chain")
+	}
+	read := func() (any, error) {
+		if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return nil, err
+		}
+		mt, data, err := conn.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		if mt != websocket.TextMessage {
+			return nil, errors.New("manager sent non-text WAL sync frame")
+		}
+		return protocol.DecodeDown(data)
+	}
+	previous := initial.Signature
+	for start := initial.Sequence; start < tip.Sequence; {
+		limit := min(protocol.MaxAuditBatchEvents, tip.Sequence-start)
+		chunk, err := snapshot.Batch(start, limit, protocol.MaxAuditBatchBytes-512)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunk) == 0 {
+			return nil, errors.New("single WAL audit exceeds batch budget")
+		}
+		end := start + len(chunk)
+		batch := protocol.AuditBatch{
+			T: "audit_batch", StartSequence: start + 1, Previous: previous,
+			Events: chunk,
+		}
+		if err := write(ctx, batch); err != nil {
+			return nil, err
+		}
+		answer, err := read()
+		if err != nil {
+			return nil, err
+		}
+		ack, ok := answer.(protocol.AuditAck)
+		if !ok || ack.Sequence != end || ack.Signature != chunk[len(chunk)-1].Signature {
+			return nil, errors.New("manager WAL ACK mismatches transmitted batch")
+		}
+		previous = ack.Signature
+		start = end
+	}
+	answer, err := read()
+	if err != nil {
+		return nil, err
+	}
+	// An event appended while replay was in progress requires a new handshake
+	// with a larger authenticated tip; it is not silently left pending forever.
+	latest, err := c.AuditSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer latest.Close()
+	if latest.Count() > tip.Sequence {
+		return nil, errors.New("new local WAL events require another sync")
+	}
+	return answer, nil
 }

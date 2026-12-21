@@ -28,6 +28,7 @@ func frameForPermit(p exitauth.ExitPermit) protocol.ExitApproved {
 
 func TestOnlinePermitShouldMatchPendingAndCurrentGrant(t *testing.T) {
 	secret := bytes.Repeat([]byte{0x67}, 32)
+	guardKey := bytes.Repeat([]byte{0x68}, 32)
 	for _, tc := range []struct {
 		name, pending, current, permit string
 		until                          int64
@@ -39,11 +40,11 @@ func TestOnlinePermitShouldMatchPendingAndCurrentGrant(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			replies := make(chan ipc.Response, 1)
 			a := &agent{cfg: config.Config{AgentID: "agent-a"}, secret: secret, grantID: tc.current, grantUntil: tc.until, pending: map[string]pendingExit{"req-1": {authID: tc.pending, reply: replies}}}
-			permit, err := exitauth.IssuePermit(secret, "agent-a", tc.permit, time.Now().Add(time.Minute))
+			permit, err := exitauth.IssuePermit(guardKey, "agent-a", tc.permit, time.Now().Add(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = exitauth.VerifyPermit(secret, permit, "agent-a", time.Now()); err != nil {
+			if err = exitauth.VerifyPermit(guardKey, permit, "agent-a", time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			frames, err := a.handle(context.Background(), frameForPermit(permit))
@@ -70,7 +71,8 @@ func TestOnlinePermitShouldMatchPendingAndCurrentGrant(t *testing.T) {
 
 func TestUnsolicitedExitApprovedDoesNotGrant(t *testing.T) {
 	secret := bytes.Repeat([]byte{0x61}, 32)
-	permit, err := exitauth.IssuePermit(secret, "agent-a", "grant-a", time.Now().Add(time.Minute))
+	guardKey := bytes.Repeat([]byte{0x62}, 32)
+	permit, err := exitauth.IssuePermit(guardKey, "agent-a", "grant-a", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,66 +85,22 @@ func TestUnsolicitedExitApprovedDoesNotGrant(t *testing.T) {
 	}
 }
 
-func TestOfflineLocalChallengeAndFiveAttemptLock(t *testing.T) {
+func TestOfflineLocalChallengeFailsClosedWithoutGuard(t *testing.T) {
 	secret := bytes.Repeat([]byte{0x64}, 32)
 	wal, err := auditlog.Open(filepath.Join(t.TempDir(), "audit.wal"), "agent-a", secret)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer wal.Close()
-	offline, err := exitauth.NewOfflineVerifier("agent-a", secret, wal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := &agent{cfg: config.Config{AgentID: "agent-a"}, log: wal, secret: secret, offline: offline}
+	a := &agent{cfg: config.Config{AgentID: "agent-a", GuardIPC: filepath.Join(t.TempDir(), "missing-guard.sock")}, log: wal, secret: secret}
 	a.guardAlive.Store(true)
 	challenge := a.handleLocal(ipc.Request{Action: "challenge", Mode: "offline_challenge"})
-	if !challenge.OK || challenge.AgentID != "agent-a" || !exitauth.VerifyChallengeFormat(challenge.Challenge) {
-		t.Fatalf("challenge response=%+v", challenge)
-	}
-	window := exitauth.Window(time.Now())
-	correct, err := exitauth.OfflineCode(secret, "agent-a", challenge.Challenge, window)
-	if err != nil {
-		t.Fatal(err)
-	}
-	valid := make(map[string]bool)
-	for _, offset := range []int64{-1, 0, 1} {
-		code, e := exitauth.OfflineCode(secret, "agent-a", challenge.Challenge, window+offset)
-		if e != nil {
-			t.Fatal(e)
-		}
-		valid[code] = true
-	}
-	wrong := ""
-	for _, candidate := range []string{"00000000", "11111111", "99999999"} {
-		if !valid[candidate] {
-			wrong = candidate
-			break
-		}
-	}
-	if wrong == "" {
-		t.Fatal("unable to choose an invalid fixture code")
-	}
-	for n := 0; n < 5; n++ {
-		response := a.handleLocal(ipc.Request{Action: "exit", Mode: "offline_challenge", Challenge: challenge.Challenge, Code: wrong})
-		if response.OK || response.Error == "" || !response.AttemptsKnown || response.AttemptsRemaining != 4-n {
-			t.Fatalf("attempt %d response=%+v", n+1, response)
-		}
-	}
-	if response := a.handleLocal(ipc.Request{Action: "exit", Mode: "offline_challenge", Challenge: challenge.Challenge, Code: correct}); response.OK {
-		t.Fatal("correct code bypassed five-attempt lock")
-	}
-	if response := a.handleLocal(ipc.Request{Action: "challenge", Mode: "offline_challenge"}); response.OK {
-		t.Fatal("new challenge bypassed lock")
+	if challenge.OK || challenge.Challenge != "" {
+		t.Fatalf("Agent minted a challenge without Guard: %+v", challenge)
 	}
 	events, err := wal.Events()
-	if err != nil || len(events) != 5 {
-		t.Fatalf("events=%d err=%v", len(events), err)
-	}
-	for _, event := range events {
-		if event.EventType != "exit_code_wrong" {
-			t.Fatalf("unexpected event %s", event.EventType)
-		}
+	if err != nil || len(events) != 0 {
+		t.Fatalf("Agent wrote an offline authorization to its device WAL: events=%d err=%v", len(events), err)
 	}
 }
 
@@ -222,6 +180,12 @@ func testLiveStop(t *testing.T, kind protection.StopKind, frameType, action stri
 		}
 		if alert.EventID != stored[0].EventID || alert.T != frameType || alert.SignalOrAction != action || alert.Detail["eventType"] != string(kind) || alert.Detail["walSignature"] != stored[0].Signature || alert.Detail["walSequence"] != float64(1) || alert.Detail["walPrevious"] != "" || strings.Contains(string(payload), "fixture-token") {
 			t.Fatalf("unexpected live alert: %s", payload)
+		}
+		if kind == protection.HostShutdown {
+			bootID, err := currentBootID()
+			if err != nil || alert.Detail["bootId"] != bootID || stored[0].Detail["bootId"] != bootID {
+				t.Fatalf("Agent shutdown claim lacks its real boot ID: alert=%v WAL=%v err=%v", alert.Detail["bootId"], stored[0].Detail["bootId"], err)
+			}
 		}
 	case <-time.After(time.Second):
 		t.Fatal("missing live stop alert")

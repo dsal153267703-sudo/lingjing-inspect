@@ -71,13 +71,26 @@ func IssuePermit(secret []byte, agentID, authID string, expiry time.Time) (ExitP
 // VerifyPermit checks shape, device binding, HMAC and expiry. It does not
 // consume a permit; use PermitVerifier.Consume for durable one-time use.
 func VerifyPermit(secret []byte, p ExitPermit, agentID string, now time.Time) error {
-	if len(secret) != 32 || !idPattern.MatchString(agentID) || p.AgentID != agentID || !idPattern.MatchString(p.AuthID) ||
-		!noncePattern.MatchString(p.Nonce) || !signaturePattern.MatchString(p.Signature) || p.ExpiresAt <= 0 {
-		return errors.New("invalid permit")
+	if len(secret) != 32 {
+		return errors.New("invalid permit key")
+	}
+	if err := ValidatePermitShape(p, agentID, now); err != nil {
+		return err
 	}
 	provided, _ := hex.DecodeString(p.Signature)
 	if !hmac.Equal(provided, signPermitHmac(secret, p)) {
 		return errors.New("invalid permit signature")
+	}
+	return nil
+}
+
+// ValidatePermitShape is safe for the less-privileged Agent: it checks only
+// wire format, binding and expiry. The Guard alone authenticates the signature
+// with its separate key and consumes the one-time permit in its private WAL.
+func ValidatePermitShape(p ExitPermit, agentID string, now time.Time) error {
+	if !idPattern.MatchString(agentID) || p.AgentID != agentID || !idPattern.MatchString(p.AuthID) ||
+		!noncePattern.MatchString(p.Nonce) || !signaturePattern.MatchString(p.Signature) || p.ExpiresAt <= 0 {
+		return errors.New("invalid permit")
 	}
 	if now.UnixMilli() > p.ExpiresAt {
 		return errors.New("permit expired")
@@ -90,10 +103,11 @@ type PermitVerifier struct {
 	agentID string
 	key     []byte
 	log     *auditlog.Log
+	bootID  string
 	used    map[string]bool
 }
 
-func NewPermitVerifier(agentID string, secret []byte, log *auditlog.Log) (*PermitVerifier, error) {
+func NewPermitVerifier(agentID string, secret []byte, log *auditlog.Log, bootID ...string) (*PermitVerifier, error) {
 	if !idPattern.MatchString(agentID) || len(secret) != 32 || log == nil {
 		return nil, errors.New("invalid permit verifier")
 	}
@@ -102,6 +116,12 @@ func NewPermitVerifier(agentID string, secret []byte, log *auditlog.Log) (*Permi
 		return nil, err
 	}
 	v := &PermitVerifier{agentID: agentID, key: append([]byte(nil), secret...), log: log, used: make(map[string]bool)}
+	if len(bootID) > 1 || (len(bootID) == 1 && !idPattern.MatchString(bootID[0])) {
+		return nil, errors.New("invalid Guard boot identity")
+	}
+	if len(bootID) == 1 {
+		v.bootID = bootID[0]
+	}
 	for _, event := range events {
 		if event.EventType == "exit_authorized" {
 			if nonce, ok := event.Detail["permitNonce"].(string); ok && noncePattern.MatchString(nonce) {
@@ -112,16 +132,26 @@ func NewPermitVerifier(agentID string, secret []byte, log *auditlog.Log) (*Permi
 	return v, nil
 }
 
-func (v *PermitVerifier) Consume(p ExitPermit, now time.Time) error {
+func (v *PermitVerifier) Consume(p ExitPermit, now time.Time, guardSessionNonce ...string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if len(guardSessionNonce) > 1 || (len(guardSessionNonce) == 1 && guardSessionNonce[0] != "" && !noncePattern.MatchString(guardSessionNonce[0])) {
+		return errors.New("invalid Guard session nonce")
+	}
 	if err := VerifyPermit(v.key, p, v.agentID, now); err != nil {
 		return err
 	}
 	if v.used[p.Nonce] {
 		return ErrReplay
 	}
-	_, err := v.log.Append("exit_authorized", map[string]any{"authId": p.AuthID, "permitNonce": p.Nonce}, now)
+	detail := map[string]any{"source": "guard", "authId": p.AuthID, "permitNonce": p.Nonce}
+	if v.bootID != "" {
+		detail["bootId"] = v.bootID
+	}
+	if len(guardSessionNonce) == 1 && guardSessionNonce[0] != "" {
+		detail["guardSessionNonce"] = guardSessionNonce[0]
+	}
+	_, err := v.log.Append("exit_authorized", detail, now)
 	if err != nil {
 		return err
 	}
@@ -150,13 +180,14 @@ type OfflineVerifier struct {
 	agentID  string
 	key      []byte
 	log      *auditlog.Log
+	bootID   string
 	active   string
 	issuedAt time.Time
 	used     map[string]bool
 	failed   int
 }
 
-func NewOfflineVerifier(agentID string, secret []byte, log *auditlog.Log) (*OfflineVerifier, error) {
+func NewOfflineVerifier(agentID string, secret []byte, log *auditlog.Log, bootID ...string) (*OfflineVerifier, error) {
 	if !idPattern.MatchString(agentID) || len(secret) != 32 || log == nil {
 		return nil, errors.New("invalid offline verifier")
 	}
@@ -165,6 +196,12 @@ func NewOfflineVerifier(agentID string, secret []byte, log *auditlog.Log) (*Offl
 		return nil, err
 	}
 	v := &OfflineVerifier{agentID: agentID, key: append([]byte(nil), secret...), log: log, used: make(map[string]bool)}
+	if len(bootID) > 1 || (len(bootID) == 1 && !idPattern.MatchString(bootID[0])) {
+		return nil, errors.New("invalid Guard boot identity")
+	}
+	if len(bootID) == 1 {
+		v.bootID = bootID[0]
+	}
 	for _, event := range events {
 		switch event.EventType {
 		case "offline_exit_reported":
@@ -223,9 +260,12 @@ func (v *OfflineVerifier) Challenge() (string, error) {
 
 // VerifyOffline durably logs every failed attempt and successful challenge
 // use. A WAL failure denies exit; it never grants an unrecorded authorization.
-func (v *OfflineVerifier) VerifyOffline(challenge, code string, now time.Time) (ExitPermit, error) {
+func (v *OfflineVerifier) VerifyOffline(challenge, code string, now time.Time, guardSessionNonce ...string) (ExitPermit, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if len(guardSessionNonce) > 1 || (len(guardSessionNonce) == 1 && guardSessionNonce[0] != "" && !noncePattern.MatchString(guardSessionNonce[0])) {
+		return ExitPermit{}, errors.New("invalid Guard session nonce")
+	}
 	if v.failed >= maximumFailures {
 		return ExitPermit{}, ErrLocked
 	}
@@ -237,6 +277,7 @@ func (v *OfflineVerifier) VerifyOffline(challenge, code string, now time.Time) (
 		return ExitPermit{}, ErrChallenge
 	}
 	valid := 0
+	matchedWindow := int64(-1)
 	if codePattern.MatchString(code) {
 		w := now.Unix() / windowSeconds
 		for _, candidate := range []int64{w - 1, w, w + 1} {
@@ -247,11 +288,17 @@ func (v *OfflineVerifier) VerifyOffline(challenge, code string, now time.Time) (
 			if err != nil {
 				return ExitPermit{}, err
 			}
-			valid |= subtle.ConstantTimeCompare([]byte(expected), []byte(code))
+			match := subtle.ConstantTimeCompare([]byte(expected), []byte(code))
+			valid |= match
+			matchedWindow = int64(subtle.ConstantTimeSelect(match, int(candidate), int(matchedWindow)))
 		}
 	}
 	if valid == 0 {
-		_, err := v.log.Append("exit_code_wrong", map[string]any{"mode": "offline_challenge", "challenge": challenge, "attempts": v.failed + 1}, now)
+		detail := map[string]any{"source": "guard", "mode": "offline_challenge", "challenge": challenge, "attempts": v.failed + 1}
+		if v.bootID != "" {
+			detail["bootId"] = v.bootID
+		}
+		_, err := v.log.Append("exit_code_wrong", detail, now)
 		if err != nil {
 			return ExitPermit{}, err
 		}
@@ -265,7 +312,14 @@ func (v *OfflineVerifier) VerifyOffline(challenge, code string, now time.Time) (
 	if err != nil {
 		return ExitPermit{}, err
 	}
-	if _, err = v.log.Append("offline_exit_reported", map[string]any{"challenge": challenge, "permitNonce": p.Nonce, "authId": p.AuthID}, now); err != nil {
+	detail := map[string]any{"source": "guard", "challenge": challenge, "window": matchedWindow, "permitNonce": p.Nonce, "authId": p.AuthID}
+	if v.bootID != "" {
+		detail["bootId"] = v.bootID
+	}
+	if len(guardSessionNonce) == 1 && guardSessionNonce[0] != "" {
+		detail["guardSessionNonce"] = guardSessionNonce[0]
+	}
+	if _, err = v.log.Append("offline_exit_reported", detail, now); err != nil {
 		return ExitPermit{}, err
 	}
 	v.used[challenge] = true

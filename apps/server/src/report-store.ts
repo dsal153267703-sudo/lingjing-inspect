@@ -7,6 +7,8 @@ export interface InspectionReport {
 	markdown_content: string;
 	html_content: string;
 	created_by: string;
+	created_by_role?: "admin" | "user";
+	scope_systems_json?: string;
 	created_at: number;
 }
 
@@ -29,7 +31,7 @@ function pageValues(page: ReportPage = {}): { limit: number; offset: number } {
 /** Archived reports remain in the same database as their campaigns. */
 export function createReportStore(db: DatabaseSync) {
 	const insert = db.prepare(
-		"INSERT INTO inspection_reports (id, campaign_id, title, markdown_content, html_content, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"INSERT INTO inspection_reports (id, campaign_id, title, markdown_content, html_content, created_by, created_by_role, scope_systems_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
 	);
 	const getById = db.prepare("SELECT * FROM inspection_reports WHERE id = ?");
 	const listAll = db.prepare("SELECT * FROM inspection_reports ORDER BY created_at DESC, id LIMIT ? OFFSET ?");
@@ -46,6 +48,8 @@ export function createReportStore(db: DatabaseSync) {
 				input.markdown_content,
 				input.html_content,
 				input.created_by,
+				input.created_by_role ?? "admin",
+				input.scope_systems_json ?? "[]",
 				input.created_at,
 			);
 			return getById.get(input.id) as unknown as InspectionReport;

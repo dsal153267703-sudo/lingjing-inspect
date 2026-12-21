@@ -63,9 +63,18 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 	status <- running
 	for {
 		select {
-		case <-ended:
+		case err := <-ended:
 			status <- svc.Status{State: svc.StopPending}
-			return false, 0
+			if h.authorized != nil && h.authorized() {
+				return false, 0
+			}
+			if IsHostShuttingDown() {
+				return false, 0
+			}
+			if err != nil {
+				return true, 1
+			}
+			return true, 1
 		case req := <-requests:
 			switch req.Cmd {
 			case svc.Interrogate:

@@ -6,8 +6,10 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -36,8 +38,22 @@ func Monitor(ctx context.Context, authorized func() bool, audit func(StopKind, s
 				return
 			case sig := <-signals:
 				// A systemd stop signal can race the logind DBus notification.
-				// Verify the host state before recording an abnormal exit.
-				if IsHostShuttingDown() {
+				// Give only SIGTERM (the service-manager stop signal) a bounded
+				// window to observe genuine host shutdown. Other signals retain
+				// the immediate unauthorized-stop path.
+				observedShutdown := func() bool {
+					select {
+					case <-shutdown:
+						return true
+					default:
+						return false
+					}
+				}
+				shuttingDown := observedShutdown() || IsHostShuttingDown()
+				if !shuttingDown && sig == syscall.SIGTERM {
+					shuttingDown = WaitForHostShutdown(ctx, observedShutdown, 900*time.Millisecond)
+				}
+				if shuttingDown {
 					audit(HostShutdown, "systemd host shutdown")
 					once.Do(func() { close(done) })
 					return
@@ -64,6 +80,10 @@ func observeLogind(ctx context.Context, shutdown chan<- struct{}) {
 	conn.Signal(signals)
 	defer conn.RemoveSignal(signals)
 	options := []dbus.MatchOption{
+		// The interface and path are not identities: another system-bus client
+		// can emit a signal with the same public headers. Ask the bus to match
+		// the owner of logind's well-known name as an initial filter.
+		dbus.WithMatchSender("org.freedesktop.login1"),
 		dbus.WithMatchInterface("org.freedesktop.login1.Manager"),
 		dbus.WithMatchMember("PrepareForShutdown"),
 		dbus.WithMatchObjectPath(dbus.ObjectPath("/org/freedesktop/login1")),
@@ -80,7 +100,15 @@ func observeLogind(ctx context.Context, shutdown chan<- struct{}) {
 			if !ok {
 				return
 			}
-			if isShutdownSignal(event) {
+			if event == nil || event.Name != "org.freedesktop.login1.Manager.PrepareForShutdown" ||
+				event.Path != dbus.ObjectPath("/org/freedesktop/login1") {
+				continue
+			}
+			// A signal addressed directly to this connection can bypass a bus
+			// match rule. Verify the bus-assigned unique sender against logind's
+			// current owner before accepting shutdown as trusted OS state.
+			owner := currentLogindOwner(ctx, conn.BusObject())
+			if isShutdownSignal(event, owner) {
 				select {
 				case shutdown <- struct{}{}:
 				default:
@@ -91,9 +119,23 @@ func observeLogind(ctx context.Context, shutdown chan<- struct{}) {
 	}
 }
 
-func isShutdownSignal(event *dbus.Signal) bool {
+func currentLogindOwner(ctx context.Context, bus dbus.BusObject) string {
+	lookupCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	var owner string
+	if err := bus.CallWithContext(lookupCtx, "org.freedesktop.DBus.GetNameOwner", 0, "org.freedesktop.login1").Store(&owner); err != nil {
+		return ""
+	}
+	if !strings.HasPrefix(owner, ":") {
+		return ""
+	}
+	return owner
+}
+
+func isShutdownSignal(event *dbus.Signal, logindOwner string) bool {
 	if event == nil || event.Name != "org.freedesktop.login1.Manager.PrepareForShutdown" ||
-		event.Path != dbus.ObjectPath("/org/freedesktop/login1") || len(event.Body) != 1 {
+		event.Path != dbus.ObjectPath("/org/freedesktop/login1") || len(event.Body) != 1 ||
+		logindOwner == "" || event.Sender != logindOwner {
 		return false
 	}
 	active, ok := event.Body[0].(bool)

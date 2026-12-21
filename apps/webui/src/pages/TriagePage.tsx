@@ -1,6 +1,9 @@
 import { Alert, Button, Card, Modal, Select, Space, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useState } from "react";
-import { apiBinary, apiJson, postJson } from "../lib/api.js";
+import { DownloadActionCard, FileDownloadChip } from "../components/FileTransferUI.js";
+import { apiBinary, apiJson, downloadBlob, postJson } from "../lib/api.js";
+import { sourceTypeLabel, verdictMeta } from "../lib/labels.js";
+import { type ConsoleUserSession, hasUserPermission } from "../shell/navigation.js";
 
 interface Campaign {
 	id: string;
@@ -62,7 +65,8 @@ export function isTriageAttention(result: Pick<Result, "ai_triage_flag">): boole
 	return result.ai_triage_flag === "suspected_fp" || result.ai_triage_flag === "suspected_fn";
 }
 
-export function TriagePage() {
+export function TriagePage({ currentUser }: { currentUser?: ConsoleUserSession | undefined } = {}) {
+	const canCreateReport = hasUserPermission(currentUser, "reports:write");
 	const [campaigns, setCampaigns] = useState<Campaign[]>([]);
 	const [systems, setSystems] = useState<System[]>([]);
 	const [selected, setSelected] = useState("");
@@ -134,12 +138,7 @@ export function TriagePage() {
 		if (!selected) return;
 		await act(async () => {
 			const blob = await apiBinary(`/api/campaigns/${encodeURIComponent(selected)}/ledger`);
-			const href = URL.createObjectURL(blob);
-			const link = document.createElement("a");
-			link.href = href;
-			link.download = `inspection-${selected}.xlsx`;
-			link.click();
-			window.setTimeout(() => URL.revokeObjectURL(href), 60_000);
+			downloadBlob(blob, `inspection-${selected}.xlsx`);
 			setInfo("四工作表台账已生成");
 		});
 	}
@@ -157,35 +156,53 @@ export function TriagePage() {
 	const returned = dispatches.filter((item) => item.fill_status === "returned");
 	return (
 		<Space orientation="vertical" size="large" style={{ width: "100%" }}>
-			<Typography.Title level={2}>排查结果汇总与 AI 甄别</Typography.Title>
+			<div>
+				<Typography.Title level={2} style={{ marginBottom: 4 }}>
+					排查结果汇总与智能甄别
+				</Typography.Title>
+				<Typography.Text type="secondary">
+					交叉比对终端机检与负责人自查结果，快速识别疑似误报和漏报，并由人工完成终审。
+				</Typography.Text>
+			</div>
 			{error ? <Alert type="error" showIcon title={error} /> : null}
 			{info ? <Alert type="success" showIcon title={info} /> : null}
-			<Card title="专项与操作">
+
+			<Card title="排查专项与复核操作">
 				<Space wrap>
 					<Select
 						aria-label="选择专项"
 						style={{ minWidth: 280 }}
 						value={selected || null}
-						placeholder="选择专项"
+						placeholder="选择排查专项"
 						options={campaigns.map((item) => ({ label: item.title, value: item.id }))}
 						onChange={(value: string) => void refresh(value)}
 					/>
 					<Button loading={busy} disabled={!selected} onClick={() => void triage()}>
-						汇总与 AI 交叉甄别
+						汇总并智能筛查疑点
 					</Button>
-					<Button loading={busy} disabled={!selected} onClick={() => void ledger()}>
-						下载 4-Sheet XLSX 台账
-					</Button>
-					<Button type="primary" loading={busy} disabled={!selected} onClick={() => void report()}>
-						生成排查报告初稿
-					</Button>
+					{canCreateReport && (
+						<Button type="primary" loading={busy} disabled={!selected} onClick={() => void report()}>
+							生成排查报告初稿
+						</Button>
+					)}
 				</Space>
-				<Space style={{ marginTop: 16 }}>
-					<Tag>汇总 {merged.length}</Tag>
-					<Tag color="red">疑似误报/漏报 {attention}</Tag>
+				<Space style={{ marginTop: 14 }} wrap>
+					<Tag>汇总条目 {merged.length}</Tag>
+					<Tag color="red">疑似误报 / 漏报 {attention}</Tag>
 					<Tag color="orange">责任人争议 {returned.length}</Tag>
 				</Space>
 			</Card>
+
+			<DownloadActionCard
+				kind="excel"
+				title="下载专项排查台账表格"
+				description="一键导出该专项的完整排查台账，包含「概览统计」「系统及整改明细」「误报漏报复核」「终端异常退出审计」四个工作表。"
+				badges={["Excel 表格 (.xlsx)", "4 个工作表", "含离线原因审计"]}
+				buttonLabel="导出排查台账"
+				loading={busy}
+				disabled={!selected}
+				onDownload={() => void ledger()}
+			/>
 			{returned.length ? (
 				<Card title="责任人争议与退回（不得视为已清除）">
 					{returned.map((row) => (
@@ -223,7 +240,14 @@ export function TriagePage() {
 							),
 						},
 						{ title: "原因", dataIndex: "ai_triage_reason", ellipsis: true },
-						{ title: "人工结论", dataIndex: "human_verdict", render: (value: string | null) => value ?? "未终审" },
+						{
+							title: "人工结论",
+							dataIndex: "human_verdict",
+							render: (value: string | null) => {
+								const meta = verdictMeta(value);
+								return <Tag color={meta.color}>{meta.label}</Tag>;
+							},
+						},
 						{
 							title: "操作",
 							render: (_: unknown, row: Result) => (
@@ -254,22 +278,34 @@ export function TriagePage() {
 								<Typography.Paragraph style={{ whiteSpace: "pre-wrap" }}>
 									{row.evidence_text || "无文字证据"}
 								</Typography.Paragraph>
-								{safeEvidenceFiles(row.evidence_files).map((fileId) => (
-									<a
-										key={fileId}
-										href={`/api/dispatches/${encodeURIComponent(row.dispatch_id)}/evidence/${encodeURIComponent(fileId)}`}
-										download
-									>
-										下载证据 {fileId}
-									</a>
-								))}
+								<Space wrap>
+									{safeEvidenceFiles(row.evidence_files).map((fileId, idx) => (
+										<FileDownloadChip
+											key={fileId}
+											href={`/api/dispatches/${encodeURIComponent(row.dispatch_id)}/evidence/${encodeURIComponent(fileId)}`}
+											label={`证据附件 #${idx + 1}`}
+											title={`下载证据附件（${fileId}）`}
+										/>
+									))}
+								</Space>
 							</Space>
 						),
 					}}
 					columns={[
 						{ title: "系统", dataIndex: "system_id", render: (value: string) => systemName.get(value) ?? value },
-						{ title: "来源", dataIndex: "source_type" },
-						{ title: "自述结论", dataIndex: "verdict" },
+						{
+							title: "来源",
+							dataIndex: "source_type",
+							render: (value: string) => <Tag>{sourceTypeLabel(value)}</Tag>,
+						},
+						{
+							title: "自述结论",
+							dataIndex: "verdict",
+							render: (value: string) => {
+								const meta = verdictMeta(value);
+								return <Tag color={meta.color}>{meta.label}</Tag>;
+							},
+						},
 						{
 							title: "检查项",
 							dataIndex: "checklist_item_id",

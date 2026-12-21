@@ -1,39 +1,59 @@
 # SentinelInspect 管理端接口契约（Step 3）
 
-管理端默认监听 `https://0.0.0.0:7777`，`--gateway-port 8443` 可将检查端 WSS 及备用 HTTP 审计接口放到独立 TLS 端口。默认 `SENTINEL_OFFLINE=1`；不开外网服务，不依赖 Docker。`--check --offline` 只校验 SQLite、密钥与 TLS，不监听端口。`--no-tls` 仅供受控本机开发，不可用于正式检查端（Go 端要求 `wss:` 与 `certPin`）。
+管理端默认监听 `https://0.0.0.0:7777`，`--gateway-port 8443` 可将检查端 WSS 及备用 HTTP 审计接口放到独立 TLS 端口。默认 `SENTINEL_OFFLINE=1`；不开外网服务，不依赖 Docker。`--check --offline` 只校验 SQLite、密钥与 TLS，不监听端口。`--no-tls` 仅供受控本机开发，且必须显式设置 `SENTINEL_HOST=127.0.0.1`、`::1` 或 `localhost`；未指定或指定非回环地址会拒绝启动。正式检查端要求 `wss:` 与 `certPin`。
 
 ## 身份与入口
 
-控制台启用 gate 时，启动日志打印 `/<gate-token>`；首次访问设置 `sentinel-gate` HMAC Cookie。管理员 `POST /api/auth/setup`（仅首次；关闭 gate 时限回环来源）创建 scrypt 口令，`POST /api/auth/login` 设置 `sentinel-auth` HMAC 无状态 Cookie；`POST /api/auth/logout` 轮换签名密钥。`GET /api/auth/session` 查询登录状态。所有 `/api/agents` 管理接口均要求有效管理员 Cookie；非同源 `Origin` 被拒绝。控制台 WS `/ws/console` 同时要求 gate 与管理员 Cookie。
+控制台启用 gate 时，启动日志打印 `/<gate-token>`；首次访问设置 `sentinel-gate` HMAC Cookie。管理员 `POST /api/auth/setup`（仅首次；关闭 gate 时限回环来源）创建 scrypt 口令，`POST /api/auth/login` 设置 `sentinel-auth` HMAC 无状态 Cookie；`POST /api/auth/logout` 轮换签名密钥。`GET /api/auth/session` 查询登录状态。`/api/agents` 管理接口要求有效控制台登录 Cookie，并逐路由校验功能权限与资产范围；退出审批、离线算号和异常标记核销另要求管理员角色。非同源 `Origin` 被拒绝。控制台 WS `/ws/console` 同时要求 gate 与控制台登录 Cookie。
 
-`/ws/agent`、`/api/agents/v1/*`、`/fill/:token`、`/api/fill/:token` **不使用** gate/管理员 Cookie；前两者必须有检查端 `Authorization: Bearer <token>`。`/api/fill/:token` 的已实现接口见下文 Step 4；独立填报页面由 Step 5 构建。
+`/ws/agent`、`/api/agents/v1/*`、`/fill/:token`、`/api/fill/:token` **不使用** gate/管理员 Cookie。`/ws/agent` 与安装包下载可使用 Agent Token；Guard v2 的异常审计直报及独立心跳使用从 Guard 专属密钥派生的 Bearer，Agent Token 不得代替。`/api/fill/:token` 的已实现接口见下文 Step 4；独立填报页面由 Step 5 构建。
 
 ## 检查端登记与 WS
 
-- `POST /api/agents/tokens` `{ "label": "...", "defaultSystemId": null }`：仅一次返回明文 `token`；数据库只保存 SHA-256。
+- `POST /api/agents/tokens` `{ "label": "...", "defaultSystemId": null }`：签发共享 Token；仅一次返回明文 `token`，数据库只保存 SHA-256。共享 Token 只可供已预登记且绑定该 Token 的历史终端继续鉴权，不允许凭 Token 在 WS 中自动创建新终端；新终端须逐台走 `POST /api/agents/enroll`。现有关联终端仍受每 Token 连接配额限制。
 - `GET /api/agents/tokens`、`POST /api/agents/tokens/:id/revoke`：管理员列出、吊销 Token；吊销会断开关联 WSS。
-- `POST /api/agents/enroll`：管理员预登记 Go 端，提交 `{agentId,hostname,osType,osDistro,osArch,agentVersion,label}`，一次性返回 `{agent,token,deviceSecret,certPin}`。服务端将 32 字节独立 `deviceSecret` 以 AES-256-GCM 存入单库，密钥明文只在这次管理员响应提供，用于本地 `sentinel-agent --enroll-stdin` 与 guard 配置。不得记录响应、不得将密钥透传给一般终端列表。客户端须先信任本管理端自签证书/内网 CA；仅配置 `certPin` 不足以替代 Go 的 X.509 信任链校验。
-- `GET /api/agents`、`GET /api/agents/:id`：返回状态、授权与审计视图，无 Token、`code_hash`、`device_secret_enc`。
-- `GET /ws/agent`：Bearer Token 校验后首帧必须是 `hello`。Token-only 新终端可从 `welcome.deviceSecret` 获取初始密钥；现有 Go 检查端为确保 WAL/guard 在首次联网前共用密钥，走上述管理员预登记路径，对不一致的 welcome 密钥拒绝接纳，不静默轮换。重连携 `hello.pendingAudits[]`；服务端校验 HMAC 链并幂等追加。`hb` 10 秒上报；受保护终端断连或 35 秒 stale 标记 `abnormal_offline`、追加 `critical` 审计、推送 `/ws/console` 的 `{t:"agent_alert",event}` 并触发 IM 通知。
+- `POST /api/agents/enroll`：持 `agents:manage` 且获完整系统授权的账号可预登记 Go 端，提交 `{agentId,hostname,osType,osDistro,osArch,agentVersion,label,systemId?}`，一次性返回 `{agent,token,deviceSecret,certPin}`；**仅管理员角色**另外一次性取得独立 `guardSecret`。普通用户响应绝不含 Guard 密钥，须由管理员后续初始化。每台新终端分别预登记并获得持久绑定该 `agentId` 的专属 Token；不能再以另一 `agentId` 通过 `hello` 建立新终端。服务端分别以 AES-256-GCM 存储 32 字节 `deviceSecret` 与独立 `guardSecret`，后者使用绑定 `agentId` 的域分离 AAD；Agent 配置、普通列表、Agent WAL 与浏览器持久存储不得出现 Guard 密钥。Guard 密钥只能单独保存到 root/SYSTEM 专属文件，经安装器交给 Guard；不得合入 `enroll.json`。客户端须同时验证 X.509 信任链和 `certPin`。
+- `POST /api/agents/enroll` 对绑定 Token、Agent 身份与可选系统资产执行同一 SQLite 事务；任一环节失败则三者全部回滚。**仅管理员**可调用 `POST /api/agents/:agentId/recover-initial-enrollment`，提交 `{expectedTokenId,reason}` 恢复“预登记响应丢失、尚未发生首次连接”的终端；成功 `201` 一次性返回 `{agent,tokenView,token,deviceSecret,guardSecret,certPin}`。服务端在事务内核实当前 Token 精确匹配、未吊销、未使用、仅绑定该 Agent，且 Agent 从未上线、没有 Agent/Guard WAL、SBOM、派单、退出授权或其他审计证据；然后吊销旧 Token、轮换独立设备及 Guard 密钥、保留原 Agent ID/资产与历史，并追加不含密钥的 `initial_enrollment_replaced` 审计。状态变化、重复旧请求、共享 Token 或已有 Guard 证据一律 `409`，普通用户即使有 `agents:manage` 也一律 `403`。管理员必须把新密钥仅保存在受保护的 Agent/Guard 配置中；此接口**不得用于已安装或已连接终端的在线密钥重置**。
+- `POST /api/agents/:id/guard-key-provision`：仅管理员、仅离线终端可用；提交 `{guardSecret:<规范 Base64 的 32 字节密钥>,reason}`，首次置入采用单库 CAS 并写不可变预审计；相同密钥重试幂等，已置入不同密钥返回 409。本接口**不允许旋转**；轮换需要单独设计密钥世代与 WAL 游标迁移，不可直接覆盖。响应不回传密钥。
+- `GET /api/agents`、`GET /api/agents/:id`：返回状态、授权与审计视图，以及由独立 Guard v2 心跳推导的 `guardProvisioned`、`guardVerified`、`guardHeartbeatAt`、`guardStale`；`hello.guardEnabled` 只是 Agent 声明，不作为 Guard 存活证明。无 Token、`code_hash`、`device_secret_enc`、`guard_secret_enc`。
+- `GET /ws/agent`：Bearer Token 校验后首帧必须是 `hello`；`agentId` 必须已通过管理 HTTP 接口预登记、绑定当前 Token，且每次 `hello` 必须附有效 `deviceSecret` HMAC `authProof`。未知 `agentId`、仅持共享 Token、无证明或证明错误均在写入终端状态和下发 `welcome` 前拒绝。`welcome` **不包含** `deviceSecret`；终端密钥只在预登记的一次性响应中交付。Guard 单独读取独立专属密钥，绝不共用 Agent 的 deviceSecret。重连携 `hello.pendingAudits[]`；服务端校验 HMAC 链并幂等追加。`hb` 10 秒上报；受保护终端断连或 35 秒 stale 标记 `abnormal_offline`、追加 `critical` 审计、推送 `/ws/console` 的 `{t:"agent_alert",event}` 并触发 IM 通知。
+
+  WAL 补报协议 v2：首次联网也必须使用预登记取得的 `deviceSecret` 签署 `hello.authProof`；已登记终端在 WAL 超过 v1 的 1024 条或 7 MiB 预算时，`hello` 发送 `pendingAudits:[]`、`syncVersion:2`、`walTip:{sequence,signature}`，并以 `deviceSecret` 对 `agentId/bootId/authProof.ts/authProof.nonce/walTip` 共同签名。服务端先返回持久连续游标 `audit_ack {sequence,signature}`，检查端逐批上送 `audit_batch {startSequence,previous,events}`（每批最多 256 条、1 MiB），每批经过链式 HMAC 与历史冲突核验、SQLite 事务提交后返回新的 `audit_ack`；断连后以服务端游标重试，未收到 ACK 不删本地 WAL。完整追平 `walTip` 才下发 `welcome` 并进入正常心跳。看门狗经备用 HTTP 先到达的高序号审计不算连续 ACK；两条补报通道共用单终端持久预算（最多 2,000,000 序号及 256 MiB，按已确认回放与先到看门狗记录累计且保守计重），每次 v2 同步最多 10 分钟，超限拒绝但不前移游标或删除既有审计。签名 WAL 的 `detail` 只接受安全整数等无歧义标量，禁止 `walSequence/walSignature/walPrevious/reportSource` 保留键。补报的高危通知最多逐条发送 20 条，超出时另发一条不含原始详情的计数摘要；原始审计仍全部入库。旧 v1 `hello.pendingAudits[]`（不超过 1024 条）保持兼容。
+  v1 兼容补报也完整保存所有验签通过的原始审计；单次 `hello` 仅对新增 `high`/`critical` 审计逐条推送前 20 条，高危通知超出时仅另推送一条不含原始详情的计数摘要；普通等级审计仍入库但不占高危通知额度。幂等重连不会重发已入库审计通知。
+  升级前应在隔离副本检查历史 WAL；若旧自定义写入器曾写入保留元数据键或非安全整数，协议将拒绝补报并保留原 WAL（fail closed），不可裁剪、清空或跳过这些审计记录以强行恢复连接。
 - `POST /api/agents/:id/sbom` `{scopes:["os_pkg",...],timeoutMs?}` 与 `POST /api/agents/:id/readonly-probe` `{probeKey,params,timeoutMs?}`：仅下发协议内固定只读采集/探针，响应 `{ok,data?|error?}`；`data` 为 JSON 序列化的 Buffer，前端应按字节结果处理。
 
 帧名与字段的可执行定义见 `apps/server/src/endpoint/agent-protocol.ts`；单帧上限 8 MiB，分片流上限 256 MiB，`reqId` 隔离且 `seq` 必须严格递增。下行执行帧名称为 **`readonly_probe`**，不接受旧帧名。
 
+Agent WS 上行排队的原始帧另设每 socket 16 MiB、全网关 64 MiB 字节上限（同时保留每 socket 64 帧上限）；超过任一限额以 WebSocket 1009 关闭。此限额不包含接收器、分片组装及运行时对象的额外内存。
+
 ## 受控退出与审计
 
-- `POST /api/agents/:id/exit-approve` `{reason}`：生成 300 秒有效的 CSPRNG 8 位数字码；仅在管理员 HTTPS 响应中一次性返回 `code`，检查端仅收 `exit_grant_notice {authId,expiresAt}`。`exit_verify` 使用恒时 HMAC 比对；5 次错码锁定并写 `exit_code_wrong`，通过后下发一次性签名 `ExitPermit`。
-- `POST /api/agents/:id/offline-code` `{reason,challenge}`：管理员输入 6 位大写数字字母挑战码，响应 8 位离线应急码；签发预审计写入不可修改表。算法与 Go 端一致，300 秒窗口及相邻窗口容忍由端侧验证。
-- `GET /api/agents/audits?agentId=&limit=&offset=`、`GET /api/agents/audits/export?agentId=`：管理员查询或 NDJSON 导出；`agent_audit_events` 的 SQLite UPDATE/DELETE 触发器始终拒绝修改。
-- `POST /api/agents/v1/abnormal-exit`：检查端看门狗以 Bearer Token 直报 `{agentId,eventId,eventType:"guard_detected_kill",occurredAt,detail,signature,walSequence,walPrevious}`。服务端校验 Token 与登记终端绑定，使用该终端密钥复算 Go WAL 的域分离 HMAC-SHA256；验签通过才幂等写入 `critical` 审计并实时推送。后续完整 `pendingAudits[]` 补报还会验证从首条开始的整条链及服务器锚点，防止单独直报缺乏完整上下文。
+- `POST /api/agents/:id/exit-approve` `{reason}`：**仅管理员角色**可签发，即使普通账号获授 `exit_audit:approve` 仍返回 403。生成 300 秒有效的 CSPRNG 8 位数字码；仅在管理员 HTTPS 响应中一次性返回 `code`，检查端仅收 `exit_grant_notice {authId,expiresAt}`。`exit_verify` 使用恒时 HMAC 比对；5 次错码锁定并写 `exit_code_wrong`，通过后下发一次性签名 `ExitPermit`。
+- `POST /api/agents/:id/offline-code` `{reason,challenge}`：**仅管理员角色**可算号，即使普通账号获授 `exit_audit:approve` 仍返回 403。管理员输入 6 位大写数字字母挑战码，响应 8 位离线应急码；签发预审计写入不可修改表。算法与 Go 端一致，300 秒窗口及相邻窗口容忍由端侧验证。
+- `POST /api/agents/:id/ack-abnormal`：**仅管理员角色**可核销已恢复在线的异常标记，即使普通账号获授 `agents:manage` 或 `exit_audit:approve` 仍返回 403；终端仍处未授权离线状态时返回 409，核销不会删除不可变审计事件。
+- `GET /api/agents/audits?agentId=&limit=&offset=`、`GET /api/agents/audits/export?agentId=`：具备退出审计读取权限的账号可查询或 NDJSON 导出；普通用户仅能访问所授权系统的终端审计，服务端以 SQL 授权条件分页查询、每批 500 条流式导出，不先将全库审计加载到内存。`agent_audit_events` 的 SQLite UPDATE/DELETE 触发器始终拒绝修改。
+- `POST /api/agents/v1/abnormal-exit`：Guard v2 直报单条签名事件或 `{agentId,events:[...]}` 连续批次。每条事件显式携 `guardKeyVersion:2`、`agentId,eventId,eventType,occurredAt,detail,signature,walSequence,walPrevious`；Bearer 为 `HMAC-SHA256(guardSecret, "GUARD_HTTP_BEARER_V2")` 的十六进制值，不是 Agent Token。签名使用独立 Guard 密钥、独立 `guard.wal` 和独立持久游标；服务端按事件 ID、序号、前驱、HMAC 与启动标识原子校验及落库。仅新验收的同启动周期 `host_shutdown` 尾事件可给当前会话有限关机宽限，重放不续期；`exit_authorized` 必须与管理员签发的在线 Permit 或离线预审计及 Guard 连续 WAL 精确匹配，不能由 Agent 自报或仅凭管理端发出 Permit 直接改状态。旧版 Agent Token/deviceSecret 签名的 Guard HTTP 报告标记 `legacy_untrusted`，只保存 info 审计，不改变在线/保护态、不触发 critical/高危通知、不授关机宽限。Guard v2 的 `guard_detected_kill` 告警配额独立于旧 Agent Token 请求与普通 Guard 事件。
+- `POST /api/agents/v1/guard-heartbeat`：Guard 每约 10 秒独立发 `{agentId,bootId,nonce:<32位小写十六进制>,occurredAt,signature:<64位小写十六进制>}`，签名正文为 `GUARD_HEARTBEAT_V2|agentId|bootId|nonce|occurredAt`，用同一独立 Guard Bearer 鉴权。管理端验证签名、±15 秒时间偏差、当前启动标识及持久单调时间防重放，以服务端接收时间记录；成功的 202 响应仅向独立 Guard 返回 `guardSessionNonce`（32 位小写十六进制）。每次有效 Agent `hello` 都轮换并持久化这个会话值，绝不通过 `welcome`、Agent Token、列表/详情或控制台 WS 泄露。Guard 将其 HMAC 封存于 Guard-only 文件并签入后续 `host_shutdown`/`exit_authorized` WAL detail；仅匹配当前值的证据可授当前会话关机宽限或改退出态，旧值仅保留历史审计。可信强杀/篡改报告无论会话值是否旧仍写 critical，不允许 Agent 反复 `hello` 压制真告警。Guard 独立心跳超过 35 秒仍无新证明时写 critical 审计并通知，Agent 的 `hb`/`hello.guardEnabled` 不能覆盖。
+
+控制台的 `guardVerified` 仅在服务端于**最近一次有效 Agent `hello` 之后**收到同一启动周期的独立 Guard 心跳时为 `true`；即使 `bootId` 未变化，同启动周期重连也会将旧心跳视为上一会话证据，直到新的 Guard 心跳到达才恢复为 `true`。Guard v2 签名审计在 SQLite 中保留原始 `guardSessionNonce` 以验证不可变证据链，但管理端详情、列表、总览、NDJSON 导出、控制台 WS 与通知回调只输出脱敏视图；唯一会返回当前值的 HTTP 接口是通过独立 Guard 凭证鉴权的心跳 202 响应。
+
+断网新启动周期尚未取得会话值时，Guard 仍可在本机验证管理员签发的离线挑战码并先 fsync 独立 WAL；复网后完整签名链及管理员预审计只能生成 `offline_exit_historical_verified` 历史核验记录，**不得**追授当前活跃会话退出权限或关机宽限，需人工复核。上一个会话的正常关机报告迟到，只能追加 `host_shutdown_late_report` 纠正注记，不删除原 critical 或改变新会话状态。旧版 `guard_http` 原始不可变审计保留，但页面须明确标作未独立验证，不得把其终止应用或“正常关机”文案当可信取证。
+
+Guard v2 跨端升级必须先在隔离环境完成管理员初次置入独立 Guard 密钥、Guard-only 可信配置清单、Agent/Guard 权限拆分、密钥/WAL 拒读与实际三端安装扫描验证，再安排管理端和同机双进程的受控短窗口切换；**仅源码测试通过不能切换真实 7777**。Guard 上报目标、证书 pin 与 Agent ID 只取 root/SYSTEM 专有的 `guard-manifest.json`，不能从 Agent 可写配置自举；升级缺该清单须提供原始受保护的登记文件。升级失败须保留旧版与完整 WAL、可回滚，不能用旧 Guard 声明补做可信关机证明。Linux 使用内核 `/proc/sys/kernel/random/boot_id`；Windows 使用系统启动环境 BootIdentifier，查询失败不回退安装时固定值或时钟估计。终端具备本机管理员/root 权限的完全攻陷仍是剩余风险，分权重点是使受限 Agent 进程无法读取 Guard 密钥、伪造 Guard 报告或关闭 Guard。
 - `GET /api/agents/v1/downloads/:platform`：`platform` 仅限 `linux-amd64`、`linux-arm64`、`windows-amd64`；检查端 Token 或管理员 Cookie 鉴权，从受限本地安装包目录读取。
 
 ## IM
 
 `GET/PUT /api/settings/im` 仅管理员可调用；配置保存在 `data/im-config.json`（0600），支持飞书/钉钉/企业微信群机器人定向 `@` 与应用 1v1、内网 `apiBaseUrl` 和自签 CA。发送失败或未配置网关时写 `data/im-pending.jsonl`（0600）待处理；消息与收件人字段经 `data/master.key` 的 AES-256-GCM 加密，填报 URL 不以明文落盘。不回滚已落盘的审计。
 
+检查端经 Agent WS 或看门狗 HTTP 自报的实时高危事件按终端统计最近 60 秒持久审计，每分钟最多发送 20 条 IM，且先前仅有高等级事件时保留首条 `critical` 的即时通知；重连或管理端重启不重置配额。管理端自行发现的异常断连、错码锁定不消耗也不受此配额压制，仍受各自安全限流；WAL 补报单独执行前述 20 条加摘要规则。所有原始审计仍按既有规则入库，控制台 WS 广播不受 IM 配额影响。
+
+Guard v2 的可信高危事件单独计算 IM 限额，旧 Agent Token/v1 来源无法消耗此预算；可信 `guard_detected_kill` 不被普通 Guard 事件的限额抑制。`guard_heartbeat_stale` 与 `guard_exit_claim_rejected` 是管理端自行发现的风险事件，不应被端侧自报配额掩盖。
+
 ## Step 4：排查业务接口
 
-本节补充 Step 4 已实现的排查业务 API。除 `/api/fill/:token` 系列外，以下 `/api/*` 均要求有效管理员 `sentinel-auth` Cookie，且请求 `Origin` 如存在须与管理端同源；gate 开启时还须满足隐藏入口条件。填报令牌**不等同管理员登录**，只能访问本派单所关联的系统、专项与证据。独立 `--gateway-port` 仅服务 Step 3 检查端备用接口，不服务这些业务 API。
+本节补充 Step 4 已实现的排查业务 API。除 `/api/fill/:token` 系列外，以下 `/api/*` 均要求有效控制台 `sentinel-auth` Cookie，并按路由校验角色、细粒度权限与资产范围；请求 `Origin` 如存在须与管理端同源，gate 开启时还须满足隐藏入口条件。填报令牌**不等同控制台登录**，只能访问本派单所关联的系统、专项与证据。独立 `--gateway-port` 仅服务 Step 3 检查端备用接口，不服务这些业务 API。
 
 ### 通用编码与返回
 
@@ -76,6 +96,8 @@
 | `POST /api/inventory/systems/:id/sbom` | 原始 CycloneDX 或 SPDX **JSON 文档**，非 multipart；上限 32 MiB | 201 `{components:[SbomComponent]}`；重复坐标导入幂等 |
 | `POST /api/inventory/systems/:id/sbom/collect` | `{agentId,scopes?}`；scope 为 `os_pkg`、`java_jar`、`python_pip`、`node_npm`、`ports_procs` | 201 `{components:[SbomComponent]}`；检查端必须在线且通过 `system_assets.agent_id` 绑定该系统。指定 scope 的旧实时快照在成功采集后替换，不覆盖手工／静态组件 |
 
+**组件级普通账号视图**：若账号仅获某系统的指定 SBOM 组件，`GET /api/inventory/systems` 与 `GET /api/inventory/systems/:id` 保留系统标识、名称等基础元数据，但该系统的 `techStack=[]`、`remark=""`；`GET /api/inventory/systems/:id/sbom` 仅返回已分配组件。该账号访问该系统的责任人或主机集合与单条详情（`owners` / `assets`）均返回 403，也不能读取该系统整机 Agent 的列表项、详情或退出审计；资产问题 JSON／Excel 与总览统计的受影响系统主机详情中也不包含整机技术栈、备注、责任人联系方式或主机信息。组件级账号可生成仅含获授权组件的排查报告初稿响应，但不能下载整机 4-Sheet 排查台账（403）；归档报告尚无持久化组件范围字段，因此后续列表、读取、修订与导出只对管理员或完整系统授权账号开放，包含本人先前创建的整机报告。管理员和完整系统授权账号保持原行为。
+
 SBOM 匹配先基于名称、PURL/CPE 与 SemVer/RPM EVR/Debian 区间保守判定（不认识的区间**不视为命中**），确定性 `confidence` 为 0.90–1.0；无明确坐标的系统画像按最多 20 个系统一批送 `matcher` 模型，AI `confidence` 仅 0.40–0.85。`impact_matches.matched_components` 记录组件 ID、名称、版本、PURL、来源、安装路径与来源终端 ID；AI 输出只能引用该批候选系统 ID，不能自动替代管理员确认。
 
 ### 只读规则库与离线 ZIP
@@ -112,6 +134,16 @@ SBOM 匹配先基于名称、PURL/CPE 与 SemVer/RPM EVR/Debian 区间保守判�
 
 `checklistItems` 每项包含 `title`、`category`、`requirement`、`fillGuide`、`requiredEvidence`（`text|screenshot|command_output|file`），可选 `mappedRuleId`、固定白名单 `probeKey` 与 `probeParams`。专项必须至少一项（最多 200 项）；创建专项与检查项同一 SQLite 事务。派单仅允许管理员已将该系统标为 `confirmed_in`、尚未派过同一专项、存在本系统责任人且截止未到；传入 `agentId` 必须已绑定本系统且在线，避免无消费端的伪排队状态。IM 失败或断网时将消息加密排队并返回 `queued:true`，不撤销派单；绑定在线检查端则下发白名单只读探针，原始输出以 `UNASSESSED_COLLECTED:` 前缀另存为 `agent_auto`，不自动判定无风险。`fillToken` 是一次性显示给管理员的高敏感值，数据库只保存其 SHA-256；`fillUrl` 使用受控私网 `SENTINEL_PUBLIC_BASE_URL`，不要转发到公网或记录到普通日志。
 
+派单通知如已进入异步 IM 网关调用，此时管理员撤销发起人权限，服务端不能撤回可能已发出的外部消息，但会把预建派单标为 `cancelled_revoked`、使其填报 Token 失效、拒绝继续下发检查端任务，并保留取消状态供管理员核查。自动核查在每个系统、每条只读探针下发及 SBOM 响应入库前再次核对会话与资产范围；中途撤权会阻止后续指令和结果写入。
+
+通知或专项的创建者即使资产分配被撤销，在仍具备相应功能权限时也保留本人旧通知、旧专项内容的 GET 读取权；这一创建者读取豁免**不授予写权**。旧专项的重新匹配、自动核查、派单、汇总甄别、报告生成及命中决策均重新核对当前系统／组件分配和具体操作边界：完全撤销资产分配时返回 403；仍有该专项关联系统的合法分配时仅按该分配执行，不能借旧创建者身份操作其他系统或组件。
+
+控制台带请求体的写接口在完整接收请求体后重新确认会话及账号角色、功能权限和资产分配快照；若管理员在慢体请求期间禁用账号或撤权，该在途请求返回 403，不得沿用进入路由时的旧授权。终端只读探针、SBOM 采集及专项自动核查还在下发前重新核对目标终端/专项的最新对象范围。
+
+通知拆解、影响语义匹配、AI 结果甄别和报告初稿生成在模型/文档解析的异步等待后、入库前再次校验发起人的会话、功能权限及相关系统/专项范围；撤权后不得落盘新结果。由控制台手动触发的整改复测在只读探针下发前及响应落盘前复核任务、整系统和共享终端的完整授权；手动 SLA 扫描在每个任务处理前及异步 IM 通知返回后复核授权，撤权后不继续写提醒状态或下发下一条复测。已发出的 IM 或探针不能由服务端撤回，因此撤权前已完成的外部动作应保留审计，而非声称已撤销。
+
+影响命中若同时包含多个组件，组件级账号仅可查看自己获授权组件的过滤视图；整条 `operator_decision` 只有在其全部命中组件均获授权时才能修改。若专项中已有包含其他组件的同系统命中，组件级账号也不可通过重新执行匹配覆盖该整条记录。派单记录没有组件级归属字段，故组件级账号无法查看同系统派单列表，也不能通过管理端证据下载接口读取该系统其他派单附件；独立的 `/api/fill/:token` 责任人填报令牌功能不受此限制。
+
 复杂 PDF 若纯 JS 提取文字不足，可由运维在管理端进程环境显式设置 `SENTINEL_PDFTOTEXT=1`，可选 `SENTINEL_PDFTOTEXT_PATH=/usr/bin/pdftotext`，启用本机命令兜底；不默认安装或下载该工具。解析器限制命令基名为 `pdftotext`、不用 Shell、限制超时和输出大小。
 
 ### 无管理员 Cookie 的责任人填报
@@ -126,7 +158,7 @@ SBOM 匹配先基于名称、PURL/CPE 与 SemVer/RPM EVR/Debian 区间保守判�
 | `POST /api/fill/:token` | `{answers:[{checklistItemId,verdict:"hit"|"clear"|"na",evidenceText,evidenceFiles?:[evidenceId]}]}` | 201 `{dispatch,resultIds}`；必须对**当前专项全部检查项各答一次**且不得重复、不得引用其他派单证据，重复提交 409 |
 | `POST /api/fill/:token/dispute` | `{reason}`（1–2048 字） | `{dispatch}`；标记人工争议，不执行普通填报 |
 
-读写均受专项/派单截止时间约束；只有 `fill_status=pending` 可提交、上传或争议。`required_evidence=screenshot` 必须至少有一个图片证据，`file` 必须至少有一个文件，`text` 必须填非空文本，`command_output` 必须有文本或附件。此处的 `verdict` 是责任人自查结论，**不是管理员终审**。
+读写均受专项/派单截止时间约束；只有 `fill_status=pending` 可提交、上传或争议。`required_evidence=screenshot` 必须至少有一个图片证据，`file` 必须至少有一个文件，`text` 必须填非空文本，`command_output` 必须有文本或附件。此处的 `verdict` 是责任人自查结论，**不是已授权控制台账号的人工作业终审**。
 
 管理员复核归档证据使用 `GET /api/dispatches/:dispatchId/evidence/:evidenceId`，须通过 gate/管理员 Cookie/同源校验；即使填报链接过期也可读取该派单附件，服务端仍检查文件类型和 SHA-256。该接口绝不开放给仅持填报令牌的用户。
 
@@ -136,13 +168,15 @@ SBOM 匹配先基于名称、PURL/CPE 与 SemVer/RPM EVR/Debian 区间保守判�
 | --- | --- | --- |
 | `GET /api/campaigns/:id/results` | 分页 | `{results:[InspectionResult]}`，包括 `agent_auto`、`owner_manual` 和 `merged` 来源 |
 | `POST /api/campaigns/:id/triage` | 无正文 | `{results:[InspectionResult]}`；聚合机检/自查，启用 `triage` 模型时标出 `suspected_fp` / `suspected_fn` 供人工复核 |
-| `POST /api/results/:id/finalize` | `{verdict:"hit"|"clear"|"na"|"error"}` | 更新后的 `merged` 行；只有管理员终审可覆盖，`hit` 才能建立整改工单 |
-| `GET /api/campaigns/:id/ledger` | 无正文 | 4 Sheet `.xlsx` 附件：概览统计、系统及整改明细、误报漏报复核、终端异常退出审计 |
+| `POST /api/results/:id/finalize` | `{verdict:"hit"|"clear"|"na"|"error"}` | 更新后的 `merged` 行；管理员或获授 `triage:manage` 且拥有完整系统范围的普通账号可终审，`hit` 才能建立整改工单 |
+| `GET /api/campaigns/:id/ledger` | 无正文 | 4 Sheet `.xlsx` 附件：概览统计、系统及整改明细、误报漏报复核、终端异常退出审计。第四表始终保留表头，但仅管理员或另获 `exit_audit:read` 的账号可看到审计行；普通账号只包含其获完整授权的终端，跨系统共用终端不进入审计附录。仅有 `reports:read` / `triage:manage` 不授予审计读取权。 |
 | `POST /api/campaigns/:id/report` | 无正文 | 201 `InspectionReport`；可用 `reporter` 模型生成 `builtin-inspection-summary` 初稿，归档于同一库 |
 | `GET /api/reports`、`GET /api/reports/:id` | 列表分页 | `{reports:[InspectionReport]}` 或单条（包含 Markdown/HTML 正文） |
 | `PATCH /api/reports/:id` | `{title?,markdown_content?}`，至少一项 | 更新归档初稿；服务端重新转义并生成 `html_content`，不接受客户端 HTML |
 
 报告、台账不会把 AI 疑似标注当终审。只读复测输出仅作取证；**自动复测不会自动判定整改闭环**，仍须管理员完成最终复核。
+
+排查结果、派单和整改工单目前仅持久化业务系统 ID、没有可验证的组件 ID 归属：组件级账号对这些整系统记录的列表、详情、导出及写入均按系统过滤后再拒绝组件范围，整机汇总甄别、结果终审和 SLA 手动扫描也只处理其完整系统授权范围。总览的整改明细与进度遵守同一边界；完整系统普通账号仍可按细粒度功能权限执行合法流程，但终端退出审批、异常标记核销及整改最终关闭/介入处置只允许管理员角色。
 
 | 方法与路径 | 请求 | 成功响应与权限边界 |
 | --- | --- | --- |
@@ -153,9 +187,9 @@ SBOM 匹配先基于名称、PURL/CPE 与 SemVer/RPM EVR/Debian 区间保守判�
 | `GET /api/remediation/:taskId` | 无正文 | `{task,logs}`，查询该工单与催办/复测日志 |
 | `POST /api/remediation/:taskId/submit` | `{ownerId,note}` | 更新后的工单；`ownerId` 必须等于工单绑定责任人，提交后进入 `pending_verify` 并尝试在线只读复测 |
 | `POST /api/remediation/:taskId/dispute` | `{ownerId,reason}` | 更新后的 `disputed` 工单；责任人须绑定该工单 |
-| `POST /api/remediation/:taskId/escalate` | `{reason}` | 管理员将争议或复杂工单置 `escalated`，停止机器催办并进入人工队列 |
+| `POST /api/remediation/:taskId/escalate` | `{reason}` | 管理员或获授 `remediation:escalate`/`remediation:manage` 且拥有完整系统范围的普通账号将争议或复杂工单置 `escalated`，停止机器催办并进入人工队列 |
 | `POST /api/remediation/:taskId/retest` | 无正文 | 对 `pending_verify` 工单触发只读复测，返回工单；离线或无批准探针时保留待人工核验状态 |
-| `POST /api/remediation/:taskId/finalize` | `{verdict:"verified_closed"|"reopen",reason}` | 管理员依据复测证据或其他核验材料关闭/重开工单，写入处理日志 |
-| `POST /api/remediation/:taskId/resolve` | `{verdict:"open"|"accepted_risk",reason}` | 管理员将 `disputed`/`escalated` 工单重新开启或接受风险，写入处理日志 |
+| `POST /api/remediation/:taskId/finalize` | `{verdict:"verified_closed"|"reopen",reason}` | **仅管理员角色**依据复测证据或其他核验材料关闭/重开工单，写入处理日志；普通账号即使获授 `remediation:finalize`/`remediation:manage` 仍返回 403 |
+| `POST /api/remediation/:taskId/resolve` | `{verdict:"open"|"accepted_risk",reason}` | **仅管理员角色**将 `disputed`/`escalated` 工单重新开启或接受风险，写入处理日志；普通账号即使获授 `remediation:resolve`/`remediation:manage` 仍返回 403 |
 
-整改与争议接口当前由管理员路由承载，`ownerId` 是**绑定关系校验字段**，不是独立的责任人登录认证；不可仅凭任意填写 `ownerId` 将该接口对未认证用户开放。`disputed`/`escalated` 暂停机器催办；`pending_verify` 的探针只从检查项固定白名单中选用。工单的系统、专项与终审结果由数据库关系约束，不接受客户端自行指定。
+整改与争议接口由已鉴权控制台路由承载；除上述两项管理员最终审批外，可授权普通账号在完整系统范围内提交、争议、升级与只读复测。`ownerId` 是**绑定关系校验字段**，不是独立的责任人登录认证；不可仅凭任意填写 `ownerId` 将该接口对未认证用户开放。`disputed`/`escalated` 暂停机器催办；`pending_verify` 的探针只从检查项固定白名单中选用。工单的系统、专项与终审结果由数据库关系约束，不接受客户端自行指定。

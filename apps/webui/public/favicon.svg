@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="灵镜智查">
+  <rect width="64" height="64" rx="13" fill="#0b1b2e"/>
+  <path d="M32 5 53 12v17c0 15-8 25-21 30C19 54 11 44 11 29V12Z" fill="#1e75b8"/>
+  <path d="m23 31 6 6 13-14" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

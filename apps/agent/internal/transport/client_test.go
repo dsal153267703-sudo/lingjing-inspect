@@ -21,7 +21,6 @@ import (
 
 func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 	var hellos, beats atomic.Int32
-	secret := bytes.Repeat([]byte{0x52}, 32)
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/ws/agent" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer fixture-token" {
@@ -48,7 +47,7 @@ func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 			return
 		}
 		hellos.Add(1)
-		if err := ws.WriteJSON(protocol.Welcome{T: "welcome", AgentID: "agent-a", ServerTime: 1, DeviceSecret: base64.StdEncoding.EncodeToString(secret)}); err != nil {
+		if err := ws.WriteJSON(protocol.Welcome{T: "welcome", AgentID: "agent-a", ServerTime: 1}); err != nil {
 			return
 		}
 		for {
@@ -67,7 +66,7 @@ func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
 	hello := protocol.Hello{T: "hello", AgentID: "agent-a", Hostname: "fixture", OSType: "linux", OSDistro: "fixture", OSArch: "amd64", IPAddrs: []string{}, AgentVersion: "1", GuardEnabled: true, BootID: "boot-a", PendingAudits: []protocol.PendingAudit{}}
-	c := Client{URL: "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/agent", Token: "fixture-token", CertPin: config.Fingerprint(srv.Certificate().Raw), ExpectedDeviceSecret: secret, RootCAs: roots, Hello: func() (protocol.Hello, error) { return hello, nil }, HeartbeatInterval: 10 * time.Millisecond}
+	c := Client{URL: "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/agent", Token: "fixture-token", CertPin: config.Fingerprint(srv.Certificate().Raw), RootCAs: roots, Hello: func() (protocol.Hello, error) { return hello, nil }, HeartbeatInterval: 10 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = c.RunOnce(ctx) // server intentionally closes after receiving a heartbeat
@@ -84,8 +83,8 @@ func TestPinnedWSSHelloHeartbeatAndNoManagerCredentialLeak(t *testing.T) {
 		t.Fatal("wrong TLS pin accepted")
 	}
 }
-func TestWelcomeCannotSilentlyRotateProvisionedDeviceSecret(t *testing.T) {
-	secret := bytes.Repeat([]byte{0x62}, 32)
+func TestWelcomeRejectsAnyUnsolicitedDeviceSecret(t *testing.T) {
+	var attempts atomic.Int32
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := upgrader.Upgrade(w, r, nil)
@@ -96,29 +95,36 @@ func TestWelcomeCannotSilentlyRotateProvisionedDeviceSecret(t *testing.T) {
 		if _, _, err := ws.ReadMessage(); err != nil {
 			return
 		}
-		_ = ws.WriteJSON(protocol.Welcome{T: "welcome", AgentID: "agent-a", ServerTime: 1, DeviceSecret: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x63}, 32))})
+		providedByte := byte(0x62)
+		if attempts.Add(1) > 1 {
+			providedByte = 0x63
+		}
+		_ = ws.WriteJSON(map[string]any{
+			"t": "welcome", "agentId": "agent-a", "serverTime": 1, "offlineExitEnabled": false,
+			"deviceSecret": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{providedByte}, 32)),
+		})
 	}))
 	defer srv.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
 	c := Client{
 		URL: "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/agent", Token: "fixture-token",
-		CertPin: config.Fingerprint(srv.Certificate().Raw), RootCAs: roots, ExpectedDeviceSecret: secret,
+		CertPin: config.Fingerprint(srv.Certificate().Raw), RootCAs: roots,
 		Hello: func() (protocol.Hello, error) {
 			return protocol.Hello{T: "hello", AgentID: "agent-a", Hostname: "fixture", OSType: "linux", OSDistro: "fixture", OSArch: "amd64", IPAddrs: []string{}, AgentVersion: "1", BootID: "boot-a", PendingAudits: []protocol.PendingAudit{}}, nil
 		},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := c.RunOnce(ctx); err == nil || !strings.Contains(err.Error(), "device secret mismatch") {
-		t.Fatalf("mismatched manager secret was accepted: %v", err)
-	}
-	if c.Connected() {
-		t.Fatal("mismatched secret established a session")
-	}
-	c.ExpectedDeviceSecret = nil
-	if err := c.RunOnce(ctx); err == nil || !strings.Contains(err.Error(), "device secret mismatch") {
-		t.Fatalf("unprovisioned transport accepted unsolicited manager secret: %v", err)
+	for _, name := range []string{"same_as_provisioned_key", "different_key"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := c.RunOnce(ctx); err == nil || !strings.Contains(err.Error(), `invalid frame field "deviceSecret"`) {
+				t.Fatalf("unsolicited manager secret was accepted: %v", err)
+			}
+			if c.Connected() {
+				t.Fatal("unsolicited manager secret established a session")
+			}
+		})
 	}
 }
 func TestManagerFrameNeverReachesHandlerBeforeWelcome(t *testing.T) {
@@ -263,5 +269,51 @@ func TestSubmitAndOutboundRejectDisconnectedWithoutLosingCode(t *testing.T) {
 	}
 	if err := c.Submit(ctx, frame); !errors.Is(err, ErrDisconnected) {
 		t.Fatalf("post-close submit: %v", err)
+	}
+}
+
+func TestHalfOpenConnectionReadDeadlineClosesDeadSession(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	releaseServer := make(chan struct{})
+	defer close(releaseServer)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		if _, _, err := ws.ReadMessage(); err != nil {
+			return
+		}
+		if err := ws.WriteJSON(protocol.Welcome{T: "welcome", AgentID: "a", ServerTime: 1}); err != nil {
+			return
+		}
+		// Stop reading from the socket so the server never sends Pong replies,
+		// simulating a silently blackholed / half-open network link.
+		<-releaseServer
+	}))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	c := Client{
+		URL:               "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/agent",
+		Token:             "fixture-token",
+		CertPin:           config.Fingerprint(srv.Certificate().Raw),
+		RootCAs:           roots,
+		HeartbeatInterval: 30 * time.Millisecond,
+		ReadTimeout:       120 * time.Millisecond,
+		Hello: func() (protocol.Hello, error) {
+			return protocol.Hello{T: "hello", AgentID: "a", Hostname: "fixture", OSType: "linux", OSDistro: "fixture", OSArch: "amd64", IPAddrs: []string{}, AgentVersion: "1", BootID: "boot", PendingAudits: []protocol.PendingAudit{}}, nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := c.RunOnce(ctx)
+	if err == nil {
+		t.Fatal("expected read deadline error on blackholed session")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("half-open session took too long to close: %s", elapsed)
 	}
 }

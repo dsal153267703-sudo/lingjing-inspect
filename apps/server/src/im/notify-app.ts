@@ -59,12 +59,18 @@ function successful(data: unknown, provider: AppTarget["channel"]): boolean {
 	return (provider === "feishu" ? reply.code : reply.errcode) === 0;
 }
 
-async function sendFeishu(app: AppTarget, userId: string, message: ImMessage): Promise<void> {
+async function sendFeishu(
+	app: AppTarget,
+	userId: string,
+	message: ImMessage,
+	assertCanContinue?: () => void,
+): Promise<void> {
 	if (!app.appId || !app.appSecret) throw new Error("飞书企业应用凭证不完整");
 	const auth = await requestImJson(endpoint(app, "open-apis/auth/v3/tenant_access_token/internal"), {
 		method: "POST",
 		body: { app_id: app.appId, app_secret: app.appSecret },
 		caCertPem: app.caCertPem,
+		assertCanContinue,
 	});
 	if (!auth.ok) throw new Error(`飞书令牌 HTTP ${auth.status}`);
 	const accessToken = token(auth.data, "tenant_access_token", "feishu");
@@ -98,16 +104,22 @@ async function sendFeishu(app: AppTarget, userId: string, message: ImMessage): P
 		headers: { authorization: `Bearer ${accessToken}` },
 		body: { receive_id: userId, msg_type: "interactive", content: JSON.stringify(card) },
 		caCertPem: app.caCertPem,
+		assertCanContinue,
 	});
 	if (!reply.ok || !successful(reply.data, "feishu")) throw new Error(`飞书私信 HTTP ${reply.status}`);
 }
 
-async function sendDingtalk(app: AppTarget, userId: string, message: ImMessage): Promise<void> {
+async function sendDingtalk(
+	app: AppTarget,
+	userId: string,
+	message: ImMessage,
+	assertCanContinue?: () => void,
+): Promise<void> {
 	if (!app.appId || !app.appSecret || !app.agentId) throw new Error("钉钉企业应用凭证不完整");
 	const authUrl = new URL(endpoint(app, "gettoken"));
 	authUrl.searchParams.set("appkey", app.appId);
 	authUrl.searchParams.set("appsecret", app.appSecret);
-	const auth = await requestImJson(authUrl.toString(), { caCertPem: app.caCertPem });
+	const auth = await requestImJson(authUrl.toString(), { caCertPem: app.caCertPem, assertCanContinue });
 	if (!auth.ok) throw new Error(`钉钉令牌 HTTP ${auth.status}`);
 	const accessToken = token(auth.data, "access_token", "dingtalk");
 	const sendUrl = new URL(endpoint(app, "topapi/message/corpconversation/asyncsend_v2"));
@@ -127,16 +139,22 @@ async function sendDingtalk(app: AppTarget, userId: string, message: ImMessage):
 		method: "POST",
 		body: { agent_id: app.agentId, userid_list: userId, to_all_user: false, msg },
 		caCertPem: app.caCertPem,
+		assertCanContinue,
 	});
 	if (!reply.ok || !successful(reply.data, "dingtalk")) throw new Error(`钉钉私信 HTTP ${reply.status}`);
 }
 
-async function sendWecom(app: AppTarget, userId: string, message: ImMessage): Promise<void> {
+async function sendWecom(
+	app: AppTarget,
+	userId: string,
+	message: ImMessage,
+	assertCanContinue?: () => void,
+): Promise<void> {
 	if (!app.corpId || !app.corpSecret || !app.agentId) throw new Error("企业微信应用凭证不完整");
 	const authUrl = new URL(endpoint(app, "cgi-bin/gettoken"));
 	authUrl.searchParams.set("corpid", app.corpId);
 	authUrl.searchParams.set("corpsecret", app.corpSecret);
-	const auth = await requestImJson(authUrl.toString(), { caCertPem: app.caCertPem });
+	const auth = await requestImJson(authUrl.toString(), { caCertPem: app.caCertPem, assertCanContinue });
 	if (!auth.ok) throw new Error(`企业微信令牌 HTTP ${auth.status}`);
 	const accessToken = token(auth.data, "access_token", "wecom");
 	const sendUrl = new URL(endpoint(app, "cgi-bin/message/send"));
@@ -159,7 +177,12 @@ async function sendWecom(app: AppTarget, userId: string, message: ImMessage): Pr
 				agentid: app.agentId,
 				text: { content: message.markdown.slice(0, 4000) },
 			};
-	const reply = await requestImJson(sendUrl.toString(), { method: "POST", body, caCertPem: app.caCertPem });
+	const reply = await requestImJson(sendUrl.toString(), {
+		method: "POST",
+		body,
+		caCertPem: app.caCertPem,
+		assertCanContinue,
+	});
 	if (!reply.ok || !successful(reply.data, "wecom")) throw new Error(`企业微信私信 HTTP ${reply.status}`);
 }
 
@@ -167,6 +190,7 @@ export async function sendAppNotifications(
 	config: ImConfig,
 	message: ImMessage,
 	recipient?: ImRecipient,
+	assertCanContinue?: () => void,
 ): Promise<ImDelivery[]> {
 	return Promise.all(
 		config.apps
@@ -176,9 +200,9 @@ export async function sendAppNotifications(
 					const id = recipientId(app, recipient);
 					if (!id) throw new Error("未配置企业应用接收人");
 					if (message.actionUrl) privateEndpointUrl(message.actionUrl);
-					if (app.channel === "feishu") await sendFeishu(app, id, message);
-					else if (app.channel === "dingtalk") await sendDingtalk(app, id, message);
-					else await sendWecom(app, id, message);
+					if (app.channel === "feishu") await sendFeishu(app, id, message, assertCanContinue);
+					else if (app.channel === "dingtalk") await sendDingtalk(app, id, message, assertCanContinue);
+					else await sendWecom(app, id, message, assertCanContinue);
 					return { id: app.id, channel: app.channel, mode: "app", ok: true };
 				} catch {
 					// Credential-bearing provider URLs and responses must never leak to the console or audit feed.
@@ -267,20 +291,25 @@ export async function sendImNotification(
 	dataDir: string,
 	message: ImMessage,
 	recipient?: ImRecipient,
+	assertCanContinue?: () => void,
 ): Promise<ImOutcome> {
 	if (!message.title.trim() || !message.markdown.trim()) throw new Error("IM 通知内容不能为空");
+	assertCanContinue?.();
 	let deliveries: ImDelivery[] = [];
 	let configError: string | undefined;
 	try {
 		const config = loadImConfig(dataDir);
 		const results = await Promise.all([
-			sendWebhookNotifications(config, message, recipient),
-			sendAppNotifications(config, message, recipient),
+			sendWebhookNotifications(config, message, recipient, assertCanContinue),
+			sendAppNotifications(config, message, recipient, assertCanContinue),
 		]);
 		deliveries = results.flat();
 	} catch {
 		configError = "IM 配置不可用";
 	}
+	// Failed provider attempts are queued only while the originating operator
+	// still owns this dispatch. An already-started network request cannot be recalled.
+	assertCanContinue?.();
 	const pendingTargetIds = deliveries.filter((result) => !result.ok).map((result) => result.id);
 	if (deliveries.length > 0 && pendingTargetIds.length === 0) return { deliveries, queued: false };
 	try {

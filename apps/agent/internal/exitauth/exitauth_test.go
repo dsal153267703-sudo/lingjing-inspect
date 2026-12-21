@@ -217,3 +217,44 @@ func TestConcurrentPermitConsumptionHasOneWinner(t *testing.T) {
 		t.Fatalf("audit events=%d err=%v", len(events), err)
 	}
 }
+
+func TestGuardSessionGenerationIsSignedIntoOfflineAndFinalAuthorization(t *testing.T) {
+	_, secret, log := testLog(t)
+	const generation = "0123456789abcdef0123456789abcdef"
+	now := time.Now()
+	offline, err := NewOfflineVerifier("node-1", secret, log, "boot-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := offline.Challenge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := OfflineCode(secret, "node-1", challenge, Window(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := offline.VerifyOffline(challenge, code, now, "NOT-HEX"); err == nil {
+		t.Fatal("invalid manager session generation was accepted")
+	}
+	permit, err := offline.VerifyOffline(challenge, code, now, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewPermitVerifier("node-1", secret, log, "boot-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifier.Consume(permit, now, generation); err != nil {
+		t.Fatal(err)
+	}
+	events, err := log.Events()
+	if err != nil || len(events) != 2 {
+		t.Fatalf("Guard exit chain missing: %v, %v", events, err)
+	}
+	for _, event := range events {
+		if event.Detail["guardSessionNonce"] != generation || event.Detail["bootId"] != "boot-1" || event.Detail["permitNonce"] != permit.Nonce {
+			t.Fatalf("Guard exit event is not generation/boot/permit bound: %+v", event)
+		}
+	}
+}

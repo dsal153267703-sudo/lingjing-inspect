@@ -243,6 +243,58 @@ describe("token-scoped owner dispatch", () => {
 			f.close();
 		}
 	});
+	it("cancels an in-flight dispatch when authorization is revoked during IM delivery", async () => {
+		const f = fixture();
+		try {
+			let resumeNotification = (): void => undefined;
+			const notificationGate = new Promise<void>((done) => {
+				resumeNotification = done;
+			});
+			let leakedFillUrl = "";
+			let continuation: (() => void) | undefined;
+			const notify = vi.fn(
+				async (message: { actionUrl: string }, _recipient: unknown, assertCanContinue?: () => void) => {
+					leakedFillUrl = message.actionUrl;
+					continuation = assertCanContinue;
+					await notificationGate;
+					return { deliveries: [], queued: false };
+				},
+			);
+			const agent = {
+				online: vi.fn(() => true),
+				executeReadOnly: vi.fn(async () => ({ ok: true as const, data: Buffer.from("should never run") })),
+				collectSbom: vi.fn(async () => ({ ok: true as const, data: Buffer.from("[]") })),
+			};
+			const service = f.makeService({ agent, notify });
+			let authorized = true;
+			const pending = service.createAndSend({
+				campaignId: f.campaign.id,
+				systemId: f.systems[0]?.id ?? "",
+				agentId: f.agent.id,
+				assertCanContinue: () => {
+					if (!authorized) throw new Error("authorization revoked");
+				},
+			});
+			expect(notify).toHaveBeenCalledTimes(1);
+			expect(f.inspection.listDispatches(f.campaign.id)).toHaveLength(1);
+			authorized = false;
+			expect(continuation).toBeTypeOf("function");
+			expect(() => continuation?.()).toThrow("authorization revoked");
+			resumeNotification();
+			await expect(pending).rejects.toThrow("authorization revoked");
+			const dispatch = f.inspection.listDispatches(f.campaign.id)[0];
+			expect(dispatch).toMatchObject({
+				fill_status: "cancelled_revoked",
+				agent_job_status: "cancelled_revoked",
+				im_status: "cancelled_revoked",
+			});
+			expect(agent.executeReadOnly).not.toHaveBeenCalled();
+			expect(f.inspection.listResults(f.campaign.id)).toEqual([]);
+			expect(() => service.getFill(leakedFillUrl.split("/").at(-1) ?? "")).toThrow("Invalid fill token");
+		} finally {
+			f.close();
+		}
+	});
 
 	it("rejects explicitly selected offline agents rather than leaving an unconsumed queued probe", async () => {
 		const f = fixture();

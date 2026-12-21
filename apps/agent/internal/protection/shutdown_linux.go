@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"sentinel-inspect/agent/internal/procutil"
 )
 
 // IsHostShuttingDown asks the local system manager, not a peer process or an
@@ -19,6 +21,7 @@ func IsHostShuttingDown() bool {
 	for _, path := range []string{"/usr/bin/systemctl", "/bin/systemctl"} {
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
 			command := exec.CommandContext(ctx, path, "is-system-running")
+			procutil.ConfigureSilent(command)
 			command.Env = []string{"LC_ALL=C"}
 			output, _ := command.Output() // systemctl uses a nonzero status for "stopping".
 			return isSystemdStopping(string(output))

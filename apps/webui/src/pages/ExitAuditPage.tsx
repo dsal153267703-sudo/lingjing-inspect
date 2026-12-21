@@ -1,6 +1,15 @@
+import { AlertFilled } from "@ant-design/icons";
 import { Alert, Button, Card, Input, Modal, Select, Space, Statistic, Tag, Timeline, Typography } from "antd";
 import { useEffect, useState } from "react";
-import { apiBinary, apiJson, apiPages, postJson } from "../lib/api.js";
+import { DownloadActionCard } from "../components/FileTransferUI.js";
+import { agentIdPattern, agentPath, apiBinary, apiJson, apiPages, downloadBlob, postJson } from "../lib/api.js";
+import {
+	auditEventLabel as formatAuditEventLabel,
+	type ParsedAuditDetail,
+	parseSafeAuditDetail,
+	severityMeta,
+} from "../lib/labels.js";
+import type { ConsoleUserSession } from "../shell/navigation.js";
 import type { CheckAgent } from "./AgentsPage.js";
 import { agentStatus } from "./AgentsPage.js";
 
@@ -29,76 +38,62 @@ interface OfflineGrant {
 }
 type VisibleGrant = { mode: "online" | "offline"; agentId: string; reference: string; code: string; expiresAt: number };
 
-const severityColor: Record<AgentAuditEvent["severity"], string> = {
-	critical: "red",
-	high: "orange",
-	medium: "gold",
-	info: "blue",
-};
-const eventLabels: Record<string, string> = {
-	abnormal_exit_attempt: "异常退出尝试",
-	guard_detected_kill: "看门狗检测强杀",
-	abnormal_offline: "异常失联",
-	exit_code_wrong: "退出码错误",
-	exit_authorized: "已授权退出",
-	offline_exit_reported: "离线退出补报",
-	host_shutdown: "主机关机或重启",
-	tamper_detected: "审计链篡改",
-};
-const agentIdPattern = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/;
+function timelineDotColor(severity: AgentAuditEvent["severity"]): string {
+	switch (severity) {
+		case "critical":
+			return "red";
+		case "high":
+			return "orange";
+		case "medium":
+			return "gold";
+		default:
+			return "blue";
+	}
+}
 
 export function secondsUntil(expiresAt: number, now: number): number {
 	return Math.max(0, Math.ceil((expiresAt - now) / 1000));
 }
 
-export function auditEventLabel(eventType: string): string {
-	return eventLabels[eventType] ?? eventType;
+export function auditEventLabel(eventType: string, detailJson?: string): string {
+	return formatAuditEventLabel(eventType, detailJson);
 }
 
-/** Only a small allow-list of non-sensitive audit metadata is rendered. */
-export function auditSummary(event: AgentAuditEvent): string {
-	let detail: unknown;
-	try {
-		detail = JSON.parse(event.detailJson) as unknown;
-	} catch {
-		return "详情格式无效";
+function redactDigits(text: string): string {
+	return text.replace(/\b\d{8}\b/g, "[已隐藏]");
+}
+
+function formatAuditSummary(parsed: ParsedAuditDetail): string {
+	const parts: string[] = [];
+	if (parsed.offlineReason) {
+		parts.push(`离线原因：${redactDigits(parsed.offlineReason).slice(0, 140)}`);
 	}
-	if (!detail || typeof detail !== "object" || Array.isArray(detail)) return "无附加说明";
-	const safe = detail as Record<string, unknown>;
-	const keys = ["phase", "mode", "signal", "attempts", "source"];
-	const parts = keys.flatMap((key) => {
-		const value = safe[key];
-		if (typeof value !== "string" && typeof value !== "number") return [];
-		return [
-			`${key}: ${String(value)
-				.replace(/\b\d{8}\b/g, "[已隐藏]")
-				.slice(0, 80)}`,
-		];
-	});
+	if (parsed.killerApp && !parsed.offlineReason?.includes(parsed.killerApp)) {
+		parts.push(`终止应用：${redactDigits(parsed.killerApp).slice(0, 100)}`);
+	}
+	for (const item of parsed.items.slice(0, 4)) {
+		parts.push(`${item.label}：${redactDigits(item.value).slice(0, 80)}`);
+	}
 	return parts.join("；") || "无附加说明";
 }
 
-function agentPath(agentId: string): string {
-	if (!agentIdPattern.test(agentId)) throw new Error("终端 ID 格式无效");
-	return `/api/agents/${agentId}`;
-}
-
-function saveBlob(blob: Blob, filename: string): void {
-	const url = URL.createObjectURL(blob);
-	const anchor = document.createElement("a");
-	anchor.href = url;
-	anchor.download = filename;
-	anchor.click();
-	window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+/** Only safe, non-sensitive audit details (offline reason, killer app, and benign metadata) are rendered. */
+export function auditSummary(event: AgentAuditEvent): string {
+	return formatAuditSummary(parseSafeAuditDetail(event.detailJson, event.eventType));
 }
 
 export function ExitAuditPage({
 	initialAgents = [],
 	initialAudits = [],
+	currentUser,
+	liveAlertSeq = 0,
 }: {
 	initialAgents?: CheckAgent[];
 	initialAudits?: AgentAuditEvent[];
+	currentUser?: ConsoleUserSession | undefined;
+	liveAlertSeq?: number;
 }) {
+	const canApprove = !currentUser || currentUser.role === "admin";
 	const [agents, setAgents] = useState(initialAgents);
 	const [audits, setAudits] = useState(initialAudits);
 	const [selectedAgentId, setSelectedAgentId] = useState("");
@@ -110,6 +105,7 @@ export function ExitAuditPage({
 	const [grant, setGrant] = useState<VisibleGrant | null>(null);
 	const [now, setNow] = useState(Date.now());
 	const [busy, setBusy] = useState(false);
+	const [exporting, setExporting] = useState(false);
 	const [error, setError] = useState("");
 	const [revision, setRevision] = useState(0);
 
@@ -141,6 +137,12 @@ export function ExitAuditPage({
 			window.clearInterval(timer);
 		};
 	}, [revision, selectedAgentId]);
+
+	useEffect(() => {
+		if (liveAlertSeq > 0) {
+			setRevision((value) => value + 1);
+		}
+	}, [liveAlertSeq]);
 
 	useEffect(() => {
 		if (!grant) return;
@@ -187,7 +189,7 @@ export function ExitAuditPage({
 	const calculateOffline = () =>
 		void run(async () => {
 			if (!agentIdPattern.test(offlineAgentId)) throw new Error("请选择有效终端");
-			if (!/^[A-Z0-9]{6}$/.test(challenge)) throw new Error("请输入检查端显示的 6 位大写字母数字挑战码");
+			if (!/^[A-Z0-9]{6}$/.test(challenge)) throw new Error("请输入终端显示的 6 位大写字母数字挑战码");
 			if (!offlineReason.trim()) throw new Error("请填写离线应急退出原因");
 			const result = await postJson<OfflineGrant>(`${agentPath(offlineAgentId)}/offline-code`, {
 				reason: offlineReason.trim(),
@@ -209,59 +211,86 @@ export function ExitAuditPage({
 		});
 	const exportAudits = () =>
 		void run(async () => {
-			const query = selectedAgentId ? `?agentId=${encodeURIComponent(selectedAgentId)}` : "";
-			const blob = await apiBinary(`/api/agents/audits/export${query}`);
-			saveBlob(blob, selectedAgentId ? `agent-audits-${selectedAgentId}.ndjson` : "agent-audits.ndjson");
+			setExporting(true);
+			try {
+				const query = selectedAgentId ? `?agentId=${encodeURIComponent(selectedAgentId)}` : "";
+				const blob = await apiBinary(`/api/agents/audits/export${query}`);
+				downloadBlob(blob, selectedAgentId ? `agent-audits-${selectedAgentId}.ndjson` : "agent-audits.ndjson");
+			} finally {
+				setExporting(false);
+			}
 		});
 
 	return (
 		<main aria-label="终端退出审计">
-			<Space direction="vertical" size="large" style={{ width: "100%" }}>
-				<Typography.Title level={2}>终端退出审计</Typography.Title>
-				<Typography.Text type="secondary">
-					在线退出码仅在本次管理员响应中显示 300 秒；离线应急须由现场终端先生成挑战码。
-				</Typography.Text>
-				{error && <Alert type="error" showIcon message={error} />}
-				<Card title="在线退出审批">
-					<Space wrap>
-						{agents.map((agent) => (
-							<Button key={agent.id} disabled={busy || !agent.online} onClick={() => setPendingAgent(agent)}>
-								{agent.hostname} <Tag color={agentStatus(agent).color}>{agentStatus(agent).label}</Tag>
-							</Button>
-						))}
-					</Space>
-					{agents.length === 0 && <Typography.Text type="secondary">暂无已登记终端。</Typography.Text>}
-				</Card>
-				<Card title="离线应急挑战响应算号器">
-					<Space direction="vertical" style={{ width: "100%" }}>
-						<Select
-							aria-label="离线终端"
-							placeholder="选择终端"
-							value={offlineAgentId || null}
-							style={{ width: 280 }}
-							options={agents.map((agent) => ({ value: agent.id, label: `${agent.hostname} (${agent.id})` }))}
-							onChange={setOfflineAgentId}
-						/>
-						<Input
-							aria-label="6 位挑战码"
-							placeholder="检查端显示的 6 位挑战码"
-							maxLength={6}
-							value={challenge}
-							onChange={(event) => setChallenge(event.target.value.toUpperCase())}
-						/>
-						<Input.TextArea
-							aria-label="离线退出原因"
-							placeholder="应急原因（将写入不可修改的预审计）"
-							value={offlineReason}
-							onChange={(event) => setOfflineReason(event.target.value)}
-						/>
-						<Button type="primary" disabled={busy} onClick={calculateOffline}>
-							计算 8 位离线退出码
-						</Button>
-					</Space>
-				</Card>
+			<Space orientation="vertical" size="large" style={{ width: "100%" }}>
+				<div>
+					<Typography.Title level={2} style={{ marginBottom: 4 }}>
+						终端退出审计
+					</Typography.Title>
+					<Typography.Text type="secondary">
+						记录终端异常离线原因与终止应用名称；在线退出动态码有效期 300 秒，离线退出需使用现场挑战码校验。
+					</Typography.Text>
+				</div>
+				{error && <Alert type="error" showIcon title={error} />}
+
+				{canApprove && (
+					<>
+						<Card title="在线退出审批">
+							<Space wrap>
+								{agents.map((agent) => (
+									<Button key={agent.id} disabled={busy || !agent.online} onClick={() => setPendingAgent(agent)}>
+										{agent.hostname} <Tag color={agentStatus(agent).color}>{agentStatus(agent).label}</Tag>
+									</Button>
+								))}
+							</Space>
+							{agents.length === 0 && <Typography.Text type="secondary">暂无已登记终端。</Typography.Text>}
+						</Card>
+						<Card title="离线应急退出算号">
+							<Space orientation="vertical" style={{ width: "100%" }}>
+								<Select
+									aria-label="离线终端"
+									placeholder="选择终端"
+									value={offlineAgentId || null}
+									style={{ width: 280 }}
+									options={agents.map((agent) => ({ value: agent.id, label: `${agent.hostname} (${agent.id})` }))}
+									onChange={setOfflineAgentId}
+								/>
+								<Input
+									aria-label="6 位挑战码"
+									placeholder="输入终端显示的 6 位挑战码"
+									maxLength={6}
+									style={{ maxWidth: 280 }}
+									value={challenge}
+									onChange={(event) => setChallenge(event.target.value.toUpperCase())}
+								/>
+								<Input.TextArea
+									aria-label="离线退出原因"
+									placeholder="填写应急退出说明（将永久记入审计日志）"
+									value={offlineReason}
+									onChange={(event) => setOfflineReason(event.target.value)}
+								/>
+								<Button type="primary" disabled={busy} onClick={calculateOffline}>
+									计算 8 位离线退出码
+								</Button>
+							</Space>
+						</Card>
+					</>
+				)}
+
+				<DownloadActionCard
+					kind="doc"
+					title="导出终端离线与退出审计日志"
+					description="导出所选或全部终端的完整离线溯源记录（包含终止应用、离线原因与时间戳），便于留档核查。"
+					badges={["逐行日志 (.ndjson)", selectedAgentId ? `仅当前筛选终端` : "全部终端"]}
+					buttonLabel="导出审计日志"
+					loading={exporting}
+					disabled={busy}
+					onDownload={exportAudits}
+				/>
+
 				<Card
-					title="异常退出与失联时间线"
+					title="异常离线与退出时间线"
 					extra={
 						<Space>
 							<Select
@@ -275,32 +304,39 @@ export function ExitAuditPage({
 								onChange={(value) => setSelectedAgentId(value === "all" ? "" : value)}
 							/>
 							<Button onClick={() => setRevision((value) => value + 1)}>刷新</Button>
-							<Button disabled={busy} onClick={exportAudits}>
-								导出 NDJSON
-							</Button>
 						</Space>
 					}
 				>
 					<Timeline
-						items={audits.map((event) => ({
-							color: severityColor[event.severity],
-							children: (
-								<Space direction="vertical" size={0}>
-									<Space>
-										<Tag color={severityColor[event.severity]}>{event.severity}</Tag>
-										<strong>{auditEventLabel(event.eventType)}</strong>
-										<Typography.Text type="secondary">
-											{event.hostname} · {new Date(event.occurredAt).toLocaleString()}
-										</Typography.Text>
+						items={audits.map((event) => {
+							const parsed = parseSafeAuditDetail(event.detailJson, event.eventType);
+							const sev = severityMeta(event.severity);
+							return {
+								color: timelineDotColor(event.severity),
+								content: (
+									<Space orientation="vertical" size={4}>
+										<Space wrap>
+											<Tag color={sev.color}>{sev.label}</Tag>
+											<strong>{auditEventLabel(event.eventType, event.detailJson)}</strong>
+											{parsed.killerApp && (
+												<span className="offline-killer-badge">
+													<AlertFilled /> 终止应用：{parsed.killerApp}
+												</span>
+											)}
+											<Typography.Text type="secondary">
+												{event.hostname} · {new Date(event.occurredAt).toLocaleString("zh-CN")}
+											</Typography.Text>
+										</Space>
+										<Typography.Text type="secondary">{formatAuditSummary(parsed)}</Typography.Text>
 									</Space>
-									<Typography.Text type="secondary">{auditSummary(event)}</Typography.Text>
-								</Space>
-							),
-						}))}
+								),
+							};
+						})}
 					/>
 					{audits.length === 0 && <Typography.Text type="secondary">暂无审计记录。</Typography.Text>}
 				</Card>
 			</Space>
+
 			<Modal
 				title={pendingAgent ? `同意 ${pendingAgent.hostname} 受控退出` : "在线退出审批"}
 				open={pendingAgent !== null}
@@ -313,7 +349,7 @@ export function ExitAuditPage({
 				confirmLoading={busy}
 				destroyOnHidden
 			>
-				<Alert type="warning" showIcon message="审批码仅给管理员，不会下发给终端；终端只收到授权 ID 与截止时间。" />
+				<Alert type="warning" showIcon title="退出码仅展示给审批管理员，终端仅接收授权状态与有效期。" />
 				<Input.TextArea
 					aria-label="在线退出原因"
 					value={approveReason}
@@ -322,6 +358,7 @@ export function ExitAuditPage({
 					style={{ marginTop: 16 }}
 				/>
 			</Modal>
+
 			<Modal
 				title={grant?.mode === "offline" ? "离线应急退出码" : "在线退出动态码"}
 				open={grant !== null}
@@ -330,14 +367,10 @@ export function ExitAuditPage({
 				destroyOnHidden
 			>
 				{grant && (
-					<Space direction="vertical" style={{ width: "100%" }}>
-						<Alert
-							type="warning"
-							showIcon
-							message="密码仅显示本次；请通过受控渠道交付现场人员，不要截图传播或写入普通日志。"
-						/>
+					<Space orientation="vertical" style={{ width: "100%" }}>
+						<Alert type="warning" showIcon title="动态码仅展示本次，请通过安全方式告知现场维护人员，勿截图传播。" />
 						<Typography.Text>
-							{grant.mode === "online" ? `授权 ID：${grant.reference}` : `挑战码：${grant.reference}`} · 终端：
+							{grant.mode === "online" ? `授权编号：${grant.reference}` : `挑战码：${grant.reference}`} · 终端：
 							{grant.agentId}
 						</Typography.Text>
 						<Typography.Title level={2} copyable={{ text: grant.code }} style={{ letterSpacing: "0.2em" }}>

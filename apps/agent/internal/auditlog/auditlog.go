@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -90,6 +91,18 @@ type Log struct {
 	key     []byte
 	mu      sync.Mutex
 	closed  bool
+	tip     walTip
+}
+
+// A digest is only a fast-path for an already fully authenticated WAL. Every
+// append still hashes every WAL byte, and any mismatch falls back to full
+// record-by-record HMAC and checkpoint verification under the process lock.
+type walTip struct {
+	valid     bool
+	size      int64
+	count     int
+	signature string
+	digest    [sha256.Size]byte
 }
 
 func Open(path, agentID string, key []byte) (*Log, error) {
@@ -104,12 +117,20 @@ func Open(path, agentID string, key []byte) (*Log, error) {
 		return nil, fmt.Errorf("audit directory permissions: %w", err)
 	}
 	log := &Log{path: path, agentID: agentID, key: append([]byte(nil), key...)}
-	if err := log.withLock(func() error { _, _, err := log.scan(); return err }); err != nil {
+	snapshot, err := log.Snapshot()
+	if err != nil {
 		log.Close()
 		return nil, err
 	}
+	if err := snapshot.Close(); err != nil {
+		log.Close()
+		return nil, err
+	}
+	log.tip = tipFromSnapshot(snapshot)
 	return log, nil
 }
+
+func (l *Log) Path() string { return l.path }
 
 func (l *Log) Close() error {
 	l.mu.Lock()
@@ -192,9 +213,17 @@ func (l *Log) headMAC(sequence uint64, signature string) string {
 }
 
 func (l *Log) verifyHead(records []record) error {
+	last := ""
+	if len(records) > 0 {
+		last = records[len(records)-1].Event.Signature
+	}
+	return l.verifyHeadAt(uint64(len(records)), last)
+}
+
+func (l *Log) verifyHeadAt(sequence uint64, signature string) error {
 	data, err := os.ReadFile(l.path + ".head")
 	if errors.Is(err, os.ErrNotExist) {
-		if len(records) == 0 {
+		if sequence == 0 {
 			return nil
 		}
 		return errors.New("audit checkpoint missing")
@@ -215,11 +244,7 @@ func (l *Log) verifyHead(records []record) error {
 	if dec.Decode(&extra) != io.EOF {
 		return errors.New("audit checkpoint has trailing data")
 	}
-	last := ""
-	if len(records) > 0 {
-		last = records[len(records)-1].Event.Signature
-	}
-	if c.Sequence != uint64(len(records)) || c.Signature != last {
+	if c.Sequence != sequence || c.Signature != signature {
 		return errors.New("audit WAL does not match checkpoint")
 	}
 	provided, err := hex.DecodeString(c.MAC)
@@ -255,7 +280,12 @@ func (l *Log) writeHead(sequence uint64, signature string) error {
 	if err = os.Rename(tmp, l.path+".head"); err != nil {
 		return err
 	}
-	return protectPrivate(l.path+".head", false)
+	if err := protectPrivate(l.path+".head", false); err != nil {
+		return err
+	}
+	// On Linux, fsync of the temporary file does not durably commit rename's
+	// directory entry. Keep the WAL and authenticated checkpoint crash-aligned.
+	return syncParentDirectory(l.path + ".head")
 }
 
 func detailOK(detail map[string]any) bool {
@@ -316,36 +346,12 @@ func (l *Log) scan() ([]record, int64, error) {
 			break
 		}
 		bytesRead += int64(len(line))
-		if len(line) > maxLineBytes || len(line) == 0 || line[len(line)-1] != '\n' {
-			return nil, 0, fmt.Errorf("audit WAL record %d is truncated or exceeds limit", len(records)+1)
-		}
 		if readErr != nil && readErr != io.EOF {
 			return nil, 0, readErr
 		}
-		var rec record
-		dec := json.NewDecoder(bytes.NewReader(line[:len(line)-1]))
-		dec.DisallowUnknownFields()
-		dec.UseNumber()
-		if err = dec.Decode(&rec); err != nil {
-			return nil, 0, fmt.Errorf("audit WAL record %d: %w", len(records)+1, err)
-		}
-		var extra any
-		if dec.Decode(&extra) != io.EOF {
-			return nil, 0, fmt.Errorf("audit WAL record %d has trailing data", len(records)+1)
-		}
-		if rec.Sequence != uint64(len(records)+1) || rec.Previous != previous || rec.AgentID != l.agentID ||
-			!validID.MatchString(rec.Event.EventID) || !eventKinds[rec.Event.EventType] || rec.Event.OccurredAt < 0 || !detailOK(rec.Event.Detail) || len(rec.Event.Signature) != 64 || strings.ToLower(rec.Event.Signature) != rec.Event.Signature {
-			return nil, 0, fmt.Errorf("audit WAL record %d violates chain or schema", len(records)+1)
-		}
-		signed := signedFields{rec.Sequence, rec.Previous, rec.AgentID, rec.Event.EventID, rec.Event.EventType, rec.Event.OccurredAt, rec.Event.Detail}
-		expected, err := l.mac(signed)
+		rec, err := verifiedRecord(line, len(records)+1, previous, l.agentID, l.key)
 		if err != nil {
 			return nil, 0, err
-		}
-		got, err := hex.DecodeString(rec.Event.Signature)
-		want, _ := hex.DecodeString(expected)
-		if err != nil || !hmac.Equal(got, want) {
-			return nil, 0, fmt.Errorf("audit WAL record %d signature mismatch", len(records)+1)
 		}
 		previous = rec.Event.Signature
 		records = append(records, rec)
@@ -356,9 +362,77 @@ func (l *Log) scan() ([]record, int64, error) {
 	return records, bytesRead, nil
 }
 
+func tipFromSnapshot(snapshot *Snapshot) walTip {
+	var digest [sha256.Size]byte
+	copy(digest[:], snapshot.contentHash.Sum(nil))
+	return walTip{valid: true, size: snapshot.size, count: snapshot.count, signature: snapshot.tip, digest: digest}
+}
+
+// hashWALFile reads the complete open file rather than trusting mtime or file
+// length. Append writes to this same descriptor after validation.
+func hashWALFile(f *os.File) (hash.Hash, int64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if info.Size() > maxWALBytes {
+		return nil, 0, errors.New("audit WAL exceeds limit")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, err
+	}
+	h := sha256.New()
+	size, err := io.Copy(h, io.LimitReader(f, maxWALBytes+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if size != info.Size() || size > maxWALBytes {
+		return nil, 0, errors.New("audit WAL changed while hashing")
+	}
+	return h, size, nil
+}
+
+func (l *Log) ensureCurrentWALFile(f *os.File) error {
+	opened, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(l.path)
+	if err != nil {
+		return err
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(opened, current) {
+		return errors.New("audit WAL path replaced during append")
+	}
+	return nil
+}
+
 func (l *Log) Append(eventType string, detail map[string]any, occurredAt time.Time) (Event, error) {
 	if !eventKinds[eventType] || !detailOK(detail) || occurredAt.UnixMilli() < 0 {
 		return Event{}, errors.New("invalid audit event")
+	}
+	const maxSafe = int64(9007199254740991)
+	for _, value := range detail {
+		switch number := value.(type) {
+		case int64:
+			if number > maxSafe || number < -maxSafe {
+				return Event{}, errors.New("audit detail integer exceeds wire range")
+			}
+		case uint64:
+			if number > uint64(maxSafe) {
+				return Event{}, errors.New("audit detail integer exceeds wire range")
+			}
+		case json.Number:
+			parsed, err := number.Int64()
+			if err != nil || parsed > maxSafe || parsed < -maxSafe {
+				return Event{}, errors.New("audit detail integer exceeds wire range")
+			}
+		}
+	}
+	for _, key := range []string{"walSequence", "walSignature", "walPrevious", "reportSource"} {
+		if _, reserved := detail[key]; reserved {
+			return Event{}, errors.New("reserved audit metadata key")
+		}
 	}
 	// Make an immutable value before lock handoff; callers may reuse their map.
 	copyDetail := make(map[string]any, len(detail))
@@ -367,20 +441,52 @@ func (l *Log) Append(eventType string, detail map[string]any, occurredAt time.Ti
 	}
 	var out Event
 	err := l.withLock(func() error {
-		records, size, err := l.scan()
+		flags := os.O_RDWR | os.O_APPEND
+		if !l.tip.valid {
+			flags |= os.O_CREATE
+		}
+		f, err := os.OpenFile(l.path, flags, 0o600)
 		if err != nil {
 			return err
 		}
-		prev := ""
-		if len(records) > 0 {
-			prev = records[len(records)-1].Event.Signature
+		defer f.Close()
+		if err := protectPrivate(l.path, false); err != nil {
+			return err
 		}
-		seq := uint64(len(records) + 1)
+		if err := l.ensureCurrentWALFile(f); err != nil {
+			return err
+		}
+		var contentHash hash.Hash
+		var prev string
+		var size int64
+		var count int
+		if l.tip.valid {
+			observedHash, observedSize, err := hashWALFile(f)
+			if err != nil {
+				return err
+			}
+			if observedSize == l.tip.size && bytes.Equal(observedHash.Sum(nil), l.tip.digest[:]) {
+				if err := l.verifyHeadAt(uint64(l.tip.count), l.tip.signature); err != nil {
+					return err
+				}
+				contentHash, size, count, prev = observedHash, observedSize, l.tip.count, l.tip.signature
+			}
+		}
+		if contentHash == nil {
+			snapshot, err := l.snapshotFileLocked(f)
+			if err != nil {
+				return err
+			}
+			defer snapshot.Close()
+			contentHash, prev, size, count = snapshot.contentHash, snapshot.tip, snapshot.size, snapshot.count
+		}
+		seq := uint64(count + 1)
 		out = Event{EventID: uuid.NewString(), EventType: eventType, OccurredAt: occurredAt.UnixMilli(), Detail: copyDetail, Sequence: seq, Previous: prev}
-		out.Signature, err = l.mac(signedFields{seq, prev, l.agentID, out.EventID, out.EventType, out.OccurredAt, out.Detail})
+		signature, err := l.mac(signedFields{seq, prev, l.agentID, out.EventID, out.EventType, out.OccurredAt, out.Detail})
 		if err != nil {
 			return err
 		}
+		out.Signature = signature
 		encoded, err := json.Marshal(record{seq, prev, l.agentID, out})
 		if err != nil {
 			return err
@@ -388,21 +494,32 @@ func (l *Log) Append(eventType string, detail map[string]any, occurredAt time.Ti
 		if len(encoded)+1 > maxLineBytes || size+int64(len(encoded)+1) > maxWALBytes {
 			return errors.New("audit WAL capacity exceeded")
 		}
-		f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-		if err != nil {
+		if err := l.ensureCurrentWALFile(f); err != nil {
 			return err
 		}
-		defer f.Close()
-		if err = protectPrivate(l.path, false); err != nil {
-			return err
-		}
-		if _, err = f.Write(append(encoded, '\n')); err != nil {
+		line := append(encoded, '\n')
+		if _, err = f.Write(line); err != nil {
 			return err
 		}
 		if err := f.Sync(); err != nil {
 			return err
 		}
-		return l.writeHead(seq, out.Signature)
+		if err := l.ensureCurrentWALFile(f); err != nil {
+			return err
+		}
+		if err := l.writeHead(seq, out.Signature); err != nil {
+			return err
+		}
+		if err := l.ensureCurrentWALFile(f); err != nil {
+			return err
+		}
+		if _, err := contentHash.Write(line); err != nil {
+			return err
+		}
+		var digest [sha256.Size]byte
+		copy(digest[:], contentHash.Sum(nil))
+		l.tip = walTip{valid: true, size: size + int64(len(line)), count: count + 1, signature: out.Signature, digest: digest}
+		return nil
 	})
 	if err != nil {
 		return Event{}, err

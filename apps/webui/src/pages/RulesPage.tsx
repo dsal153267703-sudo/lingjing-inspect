@@ -1,8 +1,12 @@
-import { Alert, Button, Card, Form, Input, Modal, Select, Space, Table, Tag, Typography, Upload } from "antd";
+import { SyncOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Form, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
 import { useCallback, useEffect, useState } from "react";
+import { UploadDropzone } from "../components/FileTransferUI.js";
 import { apiJson, postJson } from "../lib/api.js";
+import { ALL_PROBE_OPTIONS, probeKeyLabel, type ReadOnlyProbeKey } from "../lib/labels.js";
+import { type ConsoleUserSession, hasUserPermission } from "../shell/navigation.js";
 
-type ProbeKey = "process_cmdlines" | "service_version" | "config_grep" | "port_listen_check";
+type ProbeKey = ReadOnlyProbeKey;
 
 interface Rule {
 	id: string;
@@ -31,7 +35,9 @@ function tags(raw: string): string[] {
 	}
 }
 
-export function RulesPage() {
+export function RulesPage({ currentUser }: { currentUser?: ConsoleUserSession | undefined } = {}) {
+	const canWrite = hasUserPermission(currentUser, "rules:write");
+	const canDelete = hasUserPermission(currentUser, "rules:delete");
 	const [rules, setRules] = useState<Rule[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState("");
@@ -39,6 +45,7 @@ export function RulesPage() {
 	const [search, setSearch] = useState("");
 	const [creating, setCreating] = useState(false);
 	const [saving, setSaving] = useState(false);
+	const [lastBundle, setLastBundle] = useState<{ name: string; size: number } | null>(null);
 	const [form] = Form.useForm<RuleForm>();
 
 	const refresh = useCallback(async () => {
@@ -101,13 +108,35 @@ export function RulesPage() {
 		}
 	}
 
+	async function syncFromNotices() {
+		setSaving(true);
+		setError("");
+		try {
+			const result = await postJson<{
+				syncedNotices: number;
+				createdCount: number;
+				updatedCount: number;
+			}>("/api/rules/sync-from-notices", {});
+			setNotice(
+				result.syncedNotices === 0
+					? "当前暂无已导入的 Word / PDF 通知可供同步"
+					: `已根据 ${result.syncedNotices} 份 Word / PDF 通知自动调整规则库：新增 ${result.createdCount} 条，更新 ${result.updatedCount} 条`,
+			);
+			await refresh();
+		} catch (cause) {
+			setError(cause instanceof Error ? cause.message : "规则自动同步失败");
+		} finally {
+			setSaving(false);
+		}
+	}
+
 	async function importBundle(file: File) {
 		if (!file.name.toLowerCase().endsWith(".zip")) {
-			setError("请选择包含根目录 rules.json 的 ZIP 规则包");
+			setError("请选择包含 rules.json 的规则压缩包 (.zip)");
 			return;
 		}
 		if (file.size > 16 * 1024 * 1024) {
-			setError("规则包不得超过 16 MiB");
+			setError("规则压缩包不得超过 16 MB");
 			return;
 		}
 		setSaving(true);
@@ -117,9 +146,12 @@ export function RulesPage() {
 				headers: { "content-type": "application/zip" },
 				body: file,
 			});
+			setLastBundle({ name: file.name, size: file.size });
 			setError("");
 			setNotice(
-				result.duplicate ? "该规则包已导入，无重复写入" : `成功导入 ${result.count} 条规则；SHA-256 ${result.sha256}`,
+				result.duplicate
+					? "该规则包已导入过，未重复写入"
+					: `成功导入 ${result.count} 条规则（校验值 ${result.sha256.slice(0, 12)}…）`,
 			);
 			await refresh();
 		} catch (cause) {
@@ -136,36 +168,52 @@ export function RulesPage() {
 	return (
 		<Space orientation="vertical" size="large" style={{ width: "100%" }}>
 			<div>
-				<Typography.Title level={2} style={{ marginBottom: 0 }}>
+				<Typography.Title level={2} style={{ marginBottom: 4 }}>
 					合规检查规则库
 				</Typography.Title>
-				<Typography.Text type="secondary">规则仅映射检查端硬编码只读探针；支持完全离线 ZIP 导入</Typography.Text>
+				<Typography.Text type="secondary">
+					导入 Word / PDF 排查通知经智能识别后，规则库将自动新增或调整匹配规则，也支持手工维护与离线规则包导入。
+				</Typography.Text>
 			</div>
-			{error && <Alert type="error" showIcon message={error} closable onClose={() => setError("")} />}
-			{notice && <Alert type="success" showIcon message={notice} closable onClose={() => setNotice("")} />}
+			{error && <Alert type="error" showIcon title={error} closable onClose={() => setError("")} />}
+			{notice && <Alert type="success" showIcon title={notice} closable onClose={() => setNotice("")} />}
+
+			{canWrite && (
+				<UploadDropzone
+					compact
+					title="拖拽规则包到此处批量导入，或点击选择压缩包"
+					subtitle="支持内网离线规则压缩包（根目录含 rules.json），系统会自动去重与校验完整性"
+					formats={["离线规则包 (.zip)"]}
+					accept=".zip,application/zip"
+					maxSizeLabel="最大 16 MB"
+					inputAriaLabel="导入离线规则包"
+					loading={saving}
+					selectedFileName={lastBundle?.name}
+					selectedFileSize={lastBundle?.size}
+					onSelectFile={(file) => void importBundle(file)}
+				/>
+			)}
+
 			<Card>
 				<Space wrap style={{ marginBottom: 16, width: "100%", justifyContent: "space-between" }}>
 					<Input.Search
-						placeholder="按类别、标题或标签搜索"
+						placeholder="按类别、标题、来源文档或标签搜索"
 						value={search}
 						onChange={(event) => setSearch(event.target.value)}
-						style={{ width: 300 }}
+						style={{ width: 320 }}
 						allowClear
 					/>
-					<Space>
-						<Upload
-							accept=".zip,application/zip"
-							showUploadList={false}
-							beforeUpload={(file) => {
-								void importBundle(file);
-								return false;
-							}}
-						>
-							<Button loading={saving}>导入离线规则包</Button>
-						</Upload>
-						<Button type="primary" onClick={() => setCreating(true)}>
-							新增规则
-						</Button>
+					<Space wrap>
+						{canWrite && (
+							<>
+								<Button icon={<SyncOutlined />} loading={saving} onClick={() => void syncFromNotices()}>
+									按 Word/PDF 识别结果同步规则
+								</Button>
+								<Button type="primary" onClick={() => setCreating(true)}>
+									新增规则
+								</Button>
+							</>
+						)}
 						<Button onClick={() => void refresh()} loading={loading}>
 							刷新
 						</Button>
@@ -177,40 +225,70 @@ export function RulesPage() {
 					dataSource={filtered}
 					pagination={{ pageSize: 10 }}
 					columns={[
-						{ title: "类别", dataIndex: "category", width: 140 },
-						{ title: "规则", dataIndex: "title", ellipsis: true },
+						{ title: "类别", dataIndex: "category", width: 130 },
 						{
-							title: "只读探针",
+							title: "规则名称与检查要求",
+							dataIndex: "title",
+							render: (value: string, rule: Rule) => {
+								const ruleTags = tags(rule.tags);
+								const isAiSynced = ruleTags.includes("AI自动调整") || ruleTags.includes("AI自动生成");
+								const sourceTag = ruleTags.find((tag) => tag.startsWith("来源:"));
+								return (
+									<Space orientation="vertical" size={3}>
+										<Space wrap size={6}>
+											<strong>{value}</strong>
+											{isAiSynced && <Tag color="purple">AI 自动调整</Tag>}
+											{sourceTag && <Tag color="cyan">{sourceTag}</Tag>}
+										</Space>
+										<Typography.Text type="secondary" style={{ fontSize: 12, whiteSpace: "pre-line" }}>
+											{rule.description}
+										</Typography.Text>
+									</Space>
+								);
+							},
+						},
+						{
+							title: "自动核查项",
 							dataIndex: "probe_key",
-							render: (value: string | null) => (value ? <Tag color="blue">{value}</Tag> : <Tag>人工核查</Tag>),
+							width: 140,
+							render: (value: string | null) =>
+								value ? <Tag color="blue">{probeKeyLabel(value)}</Tag> : <Tag>人工核查</Tag>,
 						},
 						{
 							title: "标签",
 							dataIndex: "tags",
-							render: (value: string) => tags(value).map((tag) => <Tag key={tag}>{tag}</Tag>),
+							width: 220,
+							render: (value: string) =>
+								tags(value)
+									.filter((tag) => tag !== "AI自动调整" && tag !== "AI自动生成" && !tag.startsWith("来源:"))
+									.map((tag) => <Tag key={tag}>{tag}</Tag>),
 						},
-						{
-							title: "操作",
-							key: "actions",
-							width: 90,
-							render: (_value: unknown, rule: Rule) => (
-								<Button
-									danger
-									type="link"
-									disabled={saving}
-									onClick={() =>
-										Modal.confirm({
-											title: "删除规则？",
-											content: rule.title,
-											okType: "danger",
-											onOk: () => removeRule(rule),
-										})
-									}
-								>
-									删除
-								</Button>
-							),
-						},
+						...(canDelete
+							? [
+									{
+										title: "操作",
+										key: "actions",
+										width: 90,
+										render: (_value: unknown, rule: Rule) => (
+											<Button
+												danger
+												type="link"
+												disabled={saving}
+												onClick={() =>
+													Modal.confirm({
+														title: "确认删除这条规则？",
+														content: rule.title,
+														okType: "danger",
+														onOk: () => removeRule(rule),
+													})
+												}
+											>
+												删除
+											</Button>
+										),
+									},
+								]
+							: []),
 					]}
 				/>
 			</Card>
@@ -225,22 +303,14 @@ export function RulesPage() {
 					<Form.Item name="category" label="类别" rules={[{ required: true }]}>
 						<Input maxLength={120} />
 					</Form.Item>
-					<Form.Item name="title" label="规则标题" rules={[{ required: true }]}>
+					<Form.Item name="title" label="规则名称" rules={[{ required: true }]}>
 						<Input maxLength={240} />
 					</Form.Item>
 					<Form.Item name="description" label="检查说明" rules={[{ required: true }]}>
 						<Input.TextArea rows={4} maxLength={4000} />
 					</Form.Item>
-					<Form.Item name="probeKey" label="检查端只读探针">
-						<Select
-							allowClear
-							options={[
-								{ value: "process_cmdlines", label: "进程命令行" },
-								{ value: "service_version", label: "服务版本" },
-								{ value: "config_grep", label: "配置只读检索" },
-								{ value: "port_listen_check", label: "监听端口检查" },
-							]}
-						/>
+					<Form.Item name="probeKey" label="终端自动核查方式">
+						<Select allowClear placeholder="不选则仅人工自查" options={ALL_PROBE_OPTIONS} />
 					</Form.Item>
 					<Form.Item name="tags" label="标签（逗号分隔）">
 						<Input />

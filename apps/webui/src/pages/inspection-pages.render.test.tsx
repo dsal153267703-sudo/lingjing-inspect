@@ -68,8 +68,8 @@ describe("排查工作台页面", () => {
 	});
 	it.each([
 		["专项发起", CampaignsPage, "排查发起向导"],
-		["资产台账", InventoryPage, "业务系统与 SBOM 资产台账"],
-		["结果甄别", TriagePage, "排查结果汇总与 AI 甄别"],
+		["资产台账", InventoryPage, "业务系统与组件资产台账"],
+		["结果甄别", TriagePage, "排查结果汇总与智能甄别"],
 		["整改跟踪", RemediationPage, "整改跟踪与人工介入"],
 	])("%s 服务端静态渲染不依赖浏览器、项目切换器或外网资源", (_name, Page, title) => {
 		const html = renderToStaticMarkup(<Page />);
