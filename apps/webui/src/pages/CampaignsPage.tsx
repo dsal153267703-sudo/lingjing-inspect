@@ -73,6 +73,7 @@ interface NoticeCreated {
 		noticeFilename: string;
 		created: Array<{ id: string; title: string }>;
 		updated: Array<{ id: string; title: string }>;
+		skippedOlder?: Array<{ id: string; title: string }>;
 	};
 }
 interface Campaign {
@@ -411,13 +412,17 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 						style={{ marginTop: 12 }}
 						title={
 							notice.ruleAdjustments &&
-							(notice.ruleAdjustments.created.length > 0 || notice.ruleAdjustments.updated.length > 0)
-								? `通知已拆解，合规检查规则库已自动调整（新增 ${notice.ruleAdjustments.created.length} 条、更新 ${notice.ruleAdjustments.updated.length} 条）`
+							(notice.ruleAdjustments.created.length > 0 ||
+								notice.ruleAdjustments.updated.length > 0 ||
+								(notice.ruleAdjustments.skippedOlder?.length ?? 0) > 0)
+								? `通知已拆解，规则库已按文件上传先后自适应合并（新增 ${notice.ruleAdjustments.created.length} 条、最新文件覆盖冲突 ${notice.ruleAdjustments.updated.length} 条${(notice.ruleAdjustments.skippedOlder?.length ?? 0) > 0 ? `、保留较新规则跳过 ${notice.ruleAdjustments.skippedOlder?.length} 条` : ""}，未覆盖旧规则已完整保留）`
 								: "通知已拆解，规则映射与截止时间请在下方复核确认。"
 						}
 						description={
 							notice.ruleAdjustments &&
-							(notice.ruleAdjustments.created.length > 0 || notice.ruleAdjustments.updated.length > 0) ? (
+							(notice.ruleAdjustments.created.length > 0 ||
+								notice.ruleAdjustments.updated.length > 0 ||
+								(notice.ruleAdjustments.skippedOlder?.length ?? 0) > 0) ? (
 								<Space wrap size={[6, 6]}>
 									{notice.ruleAdjustments.created.map((rule) => (
 										<Tag key={rule.id} color="green">
@@ -426,7 +431,12 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 									))}
 									{notice.ruleAdjustments.updated.map((rule) => (
 										<Tag key={rule.id} color="blue">
-											已调整规则：{rule.title}
+											最新文件优先覆盖：{rule.title}
+										</Tag>
+									))}
+									{(notice.ruleAdjustments.skippedOlder ?? []).map((rule) => (
+										<Tag key={rule.id} color="gold">
+											已保留较新文件规则：{rule.title}
 										</Tag>
 									))}
 								</Space>

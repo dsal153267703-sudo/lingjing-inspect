@@ -9,6 +9,9 @@ export interface CheckRule {
 	description: string;
 	probe_key: string | null;
 	tags: string;
+	source_notice_id?: string;
+	source_filename?: string;
+	source_uploaded_at?: number;
 	created_at: number;
 	updated_at: number;
 }
@@ -256,12 +259,48 @@ function validateDispatch(value: CampaignDispatch): void {
 
 /** CRUD for the inspection workflow; all records share the caller's one SQLite connection. */
 export function createInspectionStore(db: DatabaseSync) {
-	const rules = makeCrud<CheckRule>(
+	const rawRules = makeCrud<
+		CheckRule & { source_notice_id: string; source_filename: string; source_uploaded_at: number }
+	>(
 		db,
 		"check_rules",
-		["id", "category", "title", "description", "probe_key", "tags", "created_at", "updated_at"],
+		[
+			"id",
+			"category",
+			"title",
+			"description",
+			"probe_key",
+			"tags",
+			"source_notice_id",
+			"source_filename",
+			"source_uploaded_at",
+			"created_at",
+			"updated_at",
+		],
 		"created_at",
 	);
+	const rules: Crud<CheckRule> = {
+		create(value) {
+			return rawRules.create({
+				...value,
+				source_notice_id: value.source_notice_id ?? "",
+				source_filename: value.source_filename ?? "",
+				source_uploaded_at: value.source_uploaded_at ?? 0,
+			});
+		},
+		get(id) {
+			return rawRules.get(id);
+		},
+		list(page) {
+			return rawRules.list(page);
+		},
+		update(id, changes) {
+			return rawRules.update(id, changes);
+		},
+		delete(id) {
+			return rawRules.delete(id);
+		},
+	};
 	const rawNotices = makeCrud<InspectionNotice & { created_by: string }>(
 		db,
 		"inspection_notices",

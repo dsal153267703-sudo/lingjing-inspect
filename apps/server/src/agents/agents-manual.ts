@@ -409,12 +409,15 @@ export function buildAgentsManualDocx(screenshots: ManualScreenshot[] = []): Buf
 		}),
 	);
 	bodyParts.push(
-		para("适用对象：安全运维人员、系统负责人、平台管理员  |  版本：v1.0（含 Fat JAR 深度排查与通用免升级核查）", {
-			color: "64748B",
-			sizeHalfPt: 18,
-			spaceBefore: 40,
-			spaceAfter: 200,
-		}),
+		para(
+			"适用对象：安全运维人员、系统负责人、平台管理员  |  版本：v1.1（含 Fat JAR 深度排查、免升级全盘核查与规则按上传先后自适应合并）",
+			{
+				color: "64748B",
+				sizeHalfPt: 18,
+				spaceBefore: 40,
+				spaceAfter: 200,
+			},
+		),
 	);
 
 	let figIndex = 0;

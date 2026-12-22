@@ -171,7 +171,7 @@ const initialDraft: EnrollmentDraft = {
 	osType: "linux",
 	osDistro: "",
 	osArch: "amd64",
-	agentVersion: "1.0.0",
+	agentVersion: "1.1.0",
 	label: "",
 	managerUrl: "",
 	systemId: "",

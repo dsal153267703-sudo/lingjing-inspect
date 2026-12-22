@@ -131,8 +131,25 @@ const PRODUCT_ALIAS_GROUPS: readonly (readonly string[])[] = [
 ];
 
 const NORMALIZED_ALIAS_MAP = new Map<string, ReadonlySet<string>>();
+const CANONICAL_ALIAS_KEY = new Map<string, string>();
+const FREE_TEXT_AMBIGUOUS_ALIASES = new Set([
+	"apache",
+	"linux",
+	"kernel",
+	"java",
+	"node",
+	"next",
+	"react",
+	"es",
+	"wp",
+	"u8",
+	"iis",
+]);
+const FREE_TEXT_PRODUCT_PATTERNS: Array<{ canonical: string; regex: RegExp }> = [];
+
 for (const group of PRODUCT_ALIAS_GROUPS) {
 	const normalizedSet = new Set(group.map(normalize).filter(Boolean));
+	const canonical = normalize(group[0] ?? "");
 	for (const key of normalizedSet) {
 		const existing = NORMALIZED_ALIAS_MAP.get(key);
 		if (existing) {
@@ -141,7 +158,44 @@ for (const group of PRODUCT_ALIAS_GROUPS) {
 		} else {
 			NORMALIZED_ALIAS_MAP.set(key, normalizedSet);
 		}
+		if (canonical && !CANONICAL_ALIAS_KEY.has(key)) {
+			CANONICAL_ALIAS_KEY.set(key, canonical);
+		}
 	}
+	if (!canonical) continue;
+	for (const raw of group) {
+		const norm = normalize(raw);
+		if (!norm || FREE_TEXT_AMBIGUOUS_ALIASES.has(norm)) continue;
+		const lower = raw.trim().toLowerCase();
+		const isCjk = /[\u3400-\u9fff]/.test(lower);
+		if (!isCjk && norm.length < 3) continue;
+		const escaped = lower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[-_\s]+/g, "[-_\\s]*");
+		const regex = isCjk ? new RegExp(escaped, "i") : new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i");
+		FREE_TEXT_PRODUCT_PATTERNS.push({ canonical, regex });
+	}
+}
+FREE_TEXT_PRODUCT_PATTERNS.push(
+	{ canonical: "apachehttpd", regex: /(?<![a-z0-9])apache[-_\s]+(?:http[-_\s]+server|httpd|2)(?![a-z0-9])/i },
+	{ canonical: "linuxkernel", regex: /(?<![a-z0-9])linux[-_\s]*(?:kernel|内核)(?![a-z0-9])/i },
+	{ canonical: "iis", regex: /(?<![a-z0-9])(?:microsoft[-_\s]+)?iis(?![a-z0-9])/i },
+	{ canonical: "yonyou", regex: /(?<![a-z0-9])(?:yonyou|用友)[-_\s]*u8(?![a-z0-9])/i },
+);
+
+/** Map any product name or alias (e.g., "Tomcat", "Apache Tomcat") to its stable canonical product key. */
+export function canonicalProductKey(name: string): string {
+	const norm = normalize(name);
+	if (!norm) return "";
+	return CANONICAL_ALIAS_KEY.get(norm) ?? norm;
+}
+
+/** Extract canonical product keys unambiguously mentioned in free-form rule/notice text. */
+export function extractMentionedProductKeys(text: string): Set<string> {
+	const found = new Set<string>();
+	if (!text.trim()) return found;
+	for (const entry of FREE_TEXT_PRODUCT_PATTERNS) {
+		if (entry.regex.test(text)) found.add(entry.canonical);
+	}
+	return found;
 }
 
 function expandNormalizedNames(names: readonly string[]): Set<string> {

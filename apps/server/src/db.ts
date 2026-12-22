@@ -181,6 +181,9 @@ CREATE TABLE IF NOT EXISTS check_rules (
   description TEXT NOT NULL,
   probe_key TEXT,                             -- 映射到 Go 端只读探测白名单键名
   tags TEXT NOT NULL DEFAULT '[]',
+  source_notice_id TEXT NOT NULL DEFAULT '',  -- 最新生效来源通知 ID（用于按上传时序解决规则冲突）
+  source_filename TEXT NOT NULL DEFAULT '',   -- 最新生效来源文件名
+  source_uploaded_at INTEGER NOT NULL DEFAULT 0, -- 最新生效来源文件上传时间戳（Unix ms）
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -339,6 +342,9 @@ export function openDatabase(path: string = DEFAULT_DATABASE_PATH): DatabaseSync
 		// Existing tokens stay shared: legacy issuance did not record whether a token was
 		// single-device, so guessing from the number of enrolled agents could break them.
 		ensureColumn(db, "agent_tokens", "bound_agent_id", "TEXT");
+		ensureColumn(db, "check_rules", "source_notice_id", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "check_rules", "source_filename", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "check_rules", "source_uploaded_at", "INTEGER NOT NULL DEFAULT 0");
 		ensureColumn(db, "inspection_notices", "created_by", "TEXT NOT NULL DEFAULT ''");
 		ensureColumn(db, "inspection_reports", "created_by_role", "TEXT NOT NULL DEFAULT 'admin'");
 		ensureColumn(db, "inspection_reports", "scope_systems_json", "TEXT NOT NULL DEFAULT '[]'");

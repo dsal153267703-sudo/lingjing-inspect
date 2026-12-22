@@ -3,6 +3,7 @@ import ExcelJS from "exceljs";
 import type {
 	createInspectionStore,
 	InspectionCampaign,
+	InspectionNotice,
 	InspectionResult,
 	RemediationTask,
 } from "../inspection-store.js";
@@ -17,7 +18,7 @@ import { collectAllPages } from "../lib/pagination.js";
 import { safeSpreadsheetCell } from "../lib/text-sanitize.js";
 import { remediationStatusLabel, styleWorksheetHeader } from "./export-shared.js";
 import { parseNoticeAffectedProducts } from "./notice-extractor.js";
-import { type AffectedProduct, componentMatchConfidence } from "./sbom-matcher.js";
+import { type AffectedProduct, canonicalProductKey, componentMatchConfidence } from "./sbom-matcher.js";
 
 type InventoryStore = ReturnType<typeof createInventoryStore>;
 type InspectionStore = ReturnType<typeof createInspectionStore>;
@@ -132,6 +133,47 @@ function formatHosts(assets: SystemAsset[]): string {
 		.join("；");
 }
 
+export interface EffectiveNoticeProduct {
+	notice: InspectionNotice;
+	product: AffectedProduct;
+	canonicalKey: string;
+	supersededNotices: string[];
+}
+
+/**
+ * Resolve standalone notice affected-product rules chronologically:
+ * when a newer uploaded notice covers the same canonical product, its version constraint
+ * supersedes conflicting older notices; products not covered by newer notices stay active.
+ */
+export function resolveEffectiveNoticeProducts(notices: readonly InspectionNotice[]): EffectiveNoticeProduct[] {
+	const newestFirst = [...notices].sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id));
+	const byProduct = new Map<string, { winnerNoticeId: string; entries: EffectiveNoticeProduct[] }>();
+	for (const notice of newestFirst) {
+		for (const product of parseAffectedProducts(notice)) {
+			const key = canonicalProductKey(product.name);
+			if (!key) continue;
+			const bucket = byProduct.get(key);
+			if (bucket) {
+				if (bucket.winnerNoticeId === notice.id) {
+					bucket.entries.push({ notice, product, canonicalKey: key, supersededNotices: [] });
+				} else {
+					for (const entry of bucket.entries) {
+						if (!entry.supersededNotices.includes(notice.source_filename)) {
+							entry.supersededNotices.push(notice.source_filename);
+						}
+					}
+				}
+				continue;
+			}
+			byProduct.set(key, {
+				winnerNoticeId: notice.id,
+				entries: [{ notice, product, canonicalKey: key, supersededNotices: [] }],
+			});
+		}
+	}
+	return [...byProduct.values()].flatMap((bucket) => bucket.entries);
+}
+
 function matchProductConstraint(
 	component: SbomComponent,
 	products: readonly AffectedProduct[],
@@ -212,6 +254,7 @@ export function collectInventoryAssetIssues(options: {
 		: allNotices.filter(
 				(n) => !linkedNoticeIds.has(n.id) && (!options.allowedNoticeIds || options.allowedNoticeIds.has(n.id)),
 			);
+	const effectiveStandalone = resolveEffectiveNoticeProducts(standaloneNotices);
 
 	// Preload campaign matches, merged results, and remediation tasks.
 	const campaignData = campaigns.map((campaign) => {
@@ -550,44 +593,53 @@ export function collectInventoryAssetIssues(options: {
 			}
 		}
 
-		// 4. Standalone parsed Word/PDF notices (uploaded & parsed, not yet turned into a campaign).
-		for (const notice of standaloneNotices) {
-			const products = parseAffectedProducts(notice);
-			if (!products.length) continue;
-			for (const component of components) {
-				const prod = matchProductConstraint(component, products);
-				if (!prod) continue;
-				const score = componentMatchConfidence(component, prod) ?? 0.93;
-				pushFinding({
-					systemId: system.id,
-					systemName: system.name,
-					systemCode: system.code,
-					department: system.department,
-					ownersText,
-					hostsText,
-					noticeFilename: notice.source_filename,
-					noticeFormat: notice.file_type,
-					campaignId: null,
-					campaignTitle: `${notice.title}（未创建专项）`,
-					riskType: "通知预匹配",
-					componentId: component.id,
-					componentName: component.name,
-					componentVersion: component.version,
-					versionRule: prod.versionConstraint ?? "按组件名命中",
-					ecosystem: component.ecosystem,
-					purl: component.purl,
-					cpe: component.cpe,
-					installPath: component.installPath,
-					source: component.source,
-					agentId: component.agentId ?? "",
-					basis: `来源文件《${notice.source_filename}》(${notice.file_type})；受影响产品规则：${prod.name}${prod.versionConstraint ? ` ${prod.versionConstraint}` : ""}；当前 SBOM 版本：${component.version}（待建专项人工确认）`,
-					matchMode: "通知原文 SBOM 预匹配",
-					confidence: score,
-					decisionStatus: "待建专项/人工确认",
-					remediationStatus: "未生成整改工单",
-					remediationDue: "",
-				});
+		// 4. Standalone parsed Word/PDF notices (chronological latest-file-wins per canonical product;
+		// older notices' uncovered products remain active).
+		for (const component of components) {
+			let bestEntry: EffectiveNoticeProduct | null = null;
+			let bestScore = -1;
+			for (const entry of effectiveStandalone) {
+				const score = componentMatchConfidence(component, entry.product);
+				if (score !== null && score > bestScore) {
+					bestScore = score;
+					bestEntry = entry;
+				}
 			}
+			if (!bestEntry) continue;
+			const { notice, product: prod, supersededNotices } = bestEntry;
+			const supersededNote =
+				supersededNotices.length > 0
+					? `（按上传先后优先采用最新文件，已覆盖旧文件《${supersededNotices.join("》《")}》冲突规则）`
+					: "";
+			pushFinding({
+				systemId: system.id,
+				systemName: system.name,
+				systemCode: system.code,
+				department: system.department,
+				ownersText,
+				hostsText,
+				noticeFilename: notice.source_filename,
+				noticeFormat: notice.file_type,
+				campaignId: null,
+				campaignTitle: `${notice.title}（未创建专项）`,
+				riskType: "通知预匹配",
+				componentId: component.id,
+				componentName: component.name,
+				componentVersion: component.version,
+				versionRule: prod.versionConstraint ?? "按组件名命中",
+				ecosystem: component.ecosystem,
+				purl: component.purl,
+				cpe: component.cpe,
+				installPath: component.installPath,
+				source: component.source,
+				agentId: component.agentId ?? "",
+				basis: `来源文件《${notice.source_filename}》(${notice.file_type})${supersededNote}；受影响产品规则：${prod.name}${prod.versionConstraint ? ` ${prod.versionConstraint}` : ""}；当前 SBOM 版本：${component.version}（待建专项人工确认）`,
+				matchMode: "通知原文 SBOM 预匹配",
+				confidence: bestScore,
+				decisionStatus: "待建专项/人工确认",
+				remediationStatus: "未生成整改工单",
+				remediationDue: "",
+			});
 		}
 
 		const issueAppsText = [

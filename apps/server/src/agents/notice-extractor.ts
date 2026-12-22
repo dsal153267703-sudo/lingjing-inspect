@@ -9,7 +9,7 @@ import { collectAllPages } from "../lib/pagination.js";
 import type { StructuredLlm } from "../llm/llm-client.js";
 import { type NoticeParserOptions, type ParsedNotice, parseNoticeDocument } from "./notice-parser.js";
 import { ALLOWED_PROBE_KEYS, compileChecklistProbePlan, type ProbeScalar } from "./probe-compiler.js";
-import type { AffectedProduct } from "./sbom-matcher.js";
+import { type AffectedProduct, canonicalProductKey, extractMentionedProductKeys } from "./sbom-matcher.js";
 
 const probeParamScalar = z.union([z.string().max(2048), z.number().int(), z.boolean(), z.null()]);
 const probeParamsSchema = z.record(z.string().max(160), probeParamScalar).optional();
@@ -159,14 +159,133 @@ function loadRules(db: DatabaseSync): CheckRule[] {
 		if (page.length < 200) return rows;
 	}
 }
-function matchRule(item: RawExtractedNotice["checklistItems"][number], rules: CheckRule[]): CheckRule | undefined {
+type CheckAspect = "version_vuln" | "port_exposure" | "config_baseline" | "file_indicator";
+
+interface ProductDescriptor {
+	name: string;
+	versionConstraint?: string | undefined;
+	keywords?: readonly string[] | undefined;
+}
+
+const VERSION_TAG_RE = /^(.+?)\s+(?:<=|>=|==|=|<|>|v?\d+\.\d+)/i;
+
+function normalizeText(value: string): string {
+	return value
+		.normalize("NFKC")
+		.toLowerCase()
+		.replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function itemRelevantProducts<T extends ProductDescriptor>(
+	item: Pick<RawExtractedNotice["checklistItems"][number], "title" | "requirement" | "fillGuide">,
+	allProducts: readonly T[],
+): T[] {
+	if (!allProducts.length) return [];
+	const combinedText = `${item.title} ${item.requirement} ${item.fillGuide}`;
+	const mentionedKeys = extractMentionedProductKeys(combinedText);
+	const normalizedText = normalizeText(combinedText);
+	const matched = allProducts.filter((product) => {
+		const key = canonicalProductKey(product.name);
+		if (key && mentionedKeys.has(key)) return true;
+		const normName = normalizeText(product.name);
+		if (normName.length >= 3 && normalizedText.includes(normName)) return true;
+		for (const kw of product.keywords ?? []) {
+			const normKw = normalizeText(kw);
+			if (normKw.length >= 3 && normalizedText.includes(normKw)) return true;
+			const kwKey = canonicalProductKey(kw);
+			if (kwKey && mentionedKeys.has(kwKey)) return true;
+		}
+		return false;
+	});
+	if (matched.length > 0) return matched;
+	// If the item explicitly references a different known product not in allProducts, never contaminate it.
+	if (mentionedKeys.size > 0) return [];
+	return allProducts.length === 1 ? [...allProducts] : [];
+}
+
+function detectAspects(text: string, probeKey?: string | null, hasVersionConstraint = false): Set<CheckAspect> {
+	const aspects = new Set<CheckAspect>();
+	if (
+		hasVersionConstraint ||
+		probeKey === "service_version" ||
+		probeKey === "software_inventory_search" ||
+		/版本|漏洞|cve-|cnvd-|升级|补丁|修复|rce|远程代码|反序列化|组件|version|patch|upgrade|vuln/i.test(text)
+	) {
+		aspects.add("version_vuln");
+	}
+	if (probeKey === "port_listen_check" || /端口|监听|暴露|公网|外网|防火墙|port|listen|expos/i.test(text)) {
+		aspects.add("port_exposure");
+	}
+	if (
+		probeKey === "config_audit" ||
+		probeKey === "config_grep" ||
+		/配置|口令|密码|认证|鉴权|权限|日志|审计|tls|ssl|加密|ajp|root|sudo|config|password|auth|baseline/i.test(text)
+	) {
+		aspects.add("config_baseline");
+	}
+	if (probeKey === "file_indicator_check" || /文件|webshell|木马|后门|特征|残留|恶意|file|indicator/i.test(text)) {
+		aspects.add("file_indicator");
+	}
+	return aspects;
+}
+
+function hasSharedEntry<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
+	for (const value of left) if (right.has(value)) return true;
+	return false;
+}
+
+function extractRuleProductKeys(rule: CheckRule): Set<string> {
+	const keys = extractMentionedProductKeys(`${rule.title} ${rule.tags} ${rule.description}`);
+	const descLine = /关联组件与版本：([^\n]+)/.exec(rule.description);
+	if (descLine?.[1]) {
+		for (const segment of descLine[1].split(/[、,，]/)) {
+			const clean = segment.replace(/\([^)]*\)/g, "").trim();
+			const key = canonicalProductKey(clean);
+			if (key) keys.add(key);
+		}
+	}
+	for (const tag of parseRuleTags(rule.tags)) {
+		const found = VERSION_TAG_RE.exec(tag.trim());
+		if (found?.[1]) {
+			const key = canonicalProductKey(found[1]);
+			if (key) keys.add(key);
+		}
+	}
+	return keys;
+}
+
+function matchRule(
+	item: RawExtractedNotice["checklistItems"][number],
+	rules: CheckRule[],
+	itemProducts: readonly ProductDescriptor[] = [],
+	excludeRuleIds?: ReadonlySet<string>,
+): CheckRule | undefined {
+	const itemText = `${item.title} ${item.requirement}`;
 	const titleWords = tokens(item.title);
-	const bodyWords = tokens(`${item.title} ${item.requirement}`);
+	const bodyWords = tokens(itemText);
 	const itemTitleLower = item.title.trim().toLowerCase();
+	const itemProductKeys = extractMentionedProductKeys(`${itemText} ${item.fillGuide}`);
+	for (const product of itemProducts) {
+		const key = canonicalProductKey(product.name);
+		if (key) itemProductKeys.add(key);
+	}
+	const itemAspects = detectAspects(
+		itemText,
+		item.suggestedProbeKey,
+		itemProducts.some((p) => Boolean(p.versionConstraint?.trim())),
+	);
+
 	let best: CheckRule | undefined;
 	let score = 0;
 	for (const rule of rules) {
 		const ruleTitleLower = rule.title.trim().toLowerCase();
+		if (excludeRuleIds?.has(rule.id) && ruleTitleLower !== itemTitleLower) continue;
+
+		const ruleProductKeys = extractRuleProductKeys(rule);
+		const sharedProduct = hasSharedEntry(itemProductKeys, ruleProductKeys);
+		// Disjoint-product guard: a notice covering product B must never overwrite an uncovered rule for product A.
+		if (itemProductKeys.size > 0 && ruleProductKeys.size > 0 && !sharedProduct) continue;
+
 		const exactName =
 			itemTitleLower.length >= 2 &&
 			ruleTitleLower.length >= 2 &&
@@ -180,7 +299,24 @@ function matchRule(item: RawExtractedNotice["checklistItems"][number], rules: Ch
 		const titleRatio = titleWords.size ? titleOverlap / titleWords.size : 0;
 		const multiTitleHit = titleOverlap >= 2 ? 0.35 : 0;
 		const bodyRatio = bodyWords.size ? bodyOverlap / bodyWords.size : 0;
-		const semanticScore = Math.max(titleRatio, multiTitleHit, bodyRatio * 0.65) + (exactName ? 0.5 : 0);
+		let semanticScore = Math.max(titleRatio, multiTitleHit, bodyRatio * 0.65) + (exactName ? 0.5 : 0);
+
+		if (sharedProduct) {
+			const ruleAspects = detectAspects(
+				`${rule.title} ${rule.description} ${rule.tags}`,
+				rule.probe_key,
+				parseRuleTags(rule.tags).some((tag) => VERSION_TAG_RE.test(tag)),
+			);
+			const compatibleAspect =
+				itemAspects.size === 0 || ruleAspects.size === 0 || hasSharedEntry(itemAspects, ruleAspects);
+			if (compatibleAspect) {
+				semanticScore = Math.max(semanticScore, 0.42) + 0.15;
+			} else if (!exactName && titleRatio < 0.5) {
+				// Same product but distinct uncovered check aspect (e.g., version vs password policy): keep separate.
+				continue;
+			}
+		}
+
 		if (semanticScore < 0.3) continue;
 		const exactCategory = item.category.toLowerCase() === rule.category.toLowerCase();
 		const candidate = semanticScore + (exactCategory ? 0.1 : 0);
@@ -217,16 +353,19 @@ export async function extractNotice(parsed: ParsedNotice, options: NoticeExtract
 		...extracted,
 		affectedProducts: normalizedProducts,
 		checklistItems: extracted.checklistItems.map((item) => {
-			const rule = matchRule(item, rules);
+			const relevantProducts = itemRelevantProducts(item, matchProducts);
+			const rule = matchRule(item, rules, relevantProducts);
 			const aiInventedForbidden =
 				typeof item.suggestedProbeKey === "string" &&
 				item.suggestedProbeKey.trim().length > 0 &&
 				!allowedProbes.has(item.suggestedProbeKey);
+			// Latest notice's valid whitelisted probe takes priority over an older rule's probe;
+			// if the notice omits a probe, preserve the matched rule's existing valid probe.
 			const preferredKey =
-				rule?.probe_key && allowedProbes.has(rule.probe_key)
-					? rule.probe_key
-					: item.suggestedProbeKey && allowedProbes.has(item.suggestedProbeKey)
-						? item.suggestedProbeKey
+				item.suggestedProbeKey && allowedProbes.has(item.suggestedProbeKey)
+					? item.suggestedProbeKey
+					: rule?.probe_key && allowedProbes.has(rule.probe_key)
+						? rule.probe_key
 						: undefined;
 			const compiled =
 				aiInventedForbidden && !preferredKey
@@ -240,7 +379,7 @@ export async function extractNotice(parsed: ParsedNotice, options: NoticeExtract
 								suggestedProbeKey: preferredKey,
 								suggestedProbeParams: item.suggestedProbeParams as Record<string, ProbeScalar> | undefined,
 							},
-							matchProducts,
+							relevantProducts.length > 0 ? relevantProducts : matchProducts,
 						);
 			const finalProbeKey = preferredKey ?? compiled?.probeKey;
 			const finalProbeParams = compiled && compiled.probeKey === finalProbeKey ? compiled.probeParams : undefined;
@@ -258,10 +397,16 @@ export async function extractNotice(parsed: ParsedNotice, options: NoticeExtract
 	};
 }
 
+export interface SyncNoticeMeta {
+	noticeId?: string;
+	uploadedAt?: number;
+}
+
 export interface RuleAdjustmentSummary {
 	noticeFilename: string;
 	created: CheckRule[];
 	updated: CheckRule[];
+	skippedOlder: CheckRule[];
 }
 
 function parseRuleTags(raw: string): string[] {
@@ -273,10 +418,10 @@ function parseRuleTags(raw: string): string[] {
 	}
 }
 
-function mergeTags(existing: string[], additions: string[]): string[] {
+function mergeTags(primary: string[], secondary: string[]): string[] {
 	const seen = new Set<string>();
 	const merged: string[] = [];
-	for (const raw of [...existing, ...additions]) {
+	for (const raw of [...primary, ...secondary]) {
 		const clean = raw.trim().slice(0, 80);
 		if (!clean) continue;
 		const key = clean.toLowerCase();
@@ -288,67 +433,161 @@ function mergeTags(existing: string[], additions: string[]): string[] {
 	return merged;
 }
 
+function retainNonConflictingTags(
+	existingTags: readonly string[],
+	incomingProducts: readonly ProductDescriptor[],
+): string[] {
+	const supersededKeys = new Set<string>();
+	for (const product of incomingProducts) {
+		if (!product.versionConstraint?.trim()) continue;
+		const key = canonicalProductKey(product.name);
+		if (key) supersededKeys.add(key);
+	}
+	return existingTags.filter((tag) => {
+		const trimmed = tag.trim();
+		if (!trimmed) return false;
+		if (trimmed.startsWith("来源:") || trimmed === "AI自动生成") return false;
+		if (supersededKeys.size > 0) {
+			const ver = VERSION_TAG_RE.exec(trimmed);
+			if (ver?.[1]) {
+				const tagKey = canonicalProductKey(ver[1]);
+				if (tagKey && supersededKeys.has(tagKey)) return false;
+			}
+		}
+		return true;
+	});
+}
+
+function extractSupersededFilename(description: string): string | undefined {
+	const match = /（已按上传先后覆盖旧文件《([^》]+)》的冲突规则）/.exec(description);
+	return match?.[1];
+}
+
 function buildRuleDescription(
 	item: ExtractedNotice["checklistItems"][number],
-	extracted: ExtractedNotice,
+	products: readonly ProductDescriptor[],
 	sourceFilename: string,
+	supersededFilename?: string,
 ): string {
-	const products = extracted.affectedProducts
+	const productLabels = products
 		.map((product) => `${product.name}${product.versionConstraint ? ` (${product.versionConstraint})` : ""}`)
 		.filter(Boolean);
 	const parts = [item.requirement.trim()];
-	if (products.length > 0) parts.push(`关联组件与版本：${products.join("、")}`);
+	if (productLabels.length > 0) parts.push(`关联组件与版本：${productLabels.join("、")}`);
 	if (item.fillGuide.trim()) parts.push(`核查指引：${item.fillGuide.trim()}`);
-	parts.push(`AI 识别同步来源：${sourceFilename}`);
+	parts.push(
+		supersededFilename
+			? `最新生效来源：${sourceFilename}（已按上传先后覆盖旧文件《${supersededFilename}》的冲突规则）`
+			: `最新生效来源：${sourceFilename}`,
+	);
 	return parts.join("\n").slice(0, 8192);
 }
 
 /**
  * Automatically adjust (update matched rules or create missing rules in) check_rules
- * based on AI-recognized Word/PDF notice content. Never writes an unwhitelisted probe_key.
+ * based on AI-recognized Word/PDF notice content in chronological upload order:
+ * - Newer uploaded files supersede conflicting rules from older files.
+ * - Older files re-synced after newer files NEVER overwrite newer rules.
+ * - Rules from older files that are not covered by newer files remain untouched.
+ * - Never writes an unwhitelisted probe_key.
  */
 export function syncRulesFromNotice(
 	db: DatabaseSync,
 	extracted: ExtractedNotice,
 	sourceFilename: string,
+	meta: SyncNoticeMeta = {},
 ): { extracted: ExtractedNotice; adjustment: RuleAdjustmentSummary } {
 	const store = createInspectionStore(db);
 	const rules = loadRules(db);
 	const created: CheckRule[] = [];
 	const updated: CheckRule[] = [];
+	const skippedOlder: CheckRule[] = [];
 	const updatedIds = new Set<string>();
+	const skippedOlderIds = new Set<string>();
+	const touchedInCurrentNotice = new Set<string>();
 	const now = Date.now();
+	const incomingUploadedAt = meta.uploadedAt ?? now;
+	const noticeId = (meta.noticeId ?? "").trim();
 	const sourceTag = `来源:${sourceFilename.slice(0, 60)}`;
-	const productTags = extracted.affectedProducts.flatMap((product) => [
-		product.name,
-		...(product.versionConstraint ? [`${product.name} ${product.versionConstraint}`] : []),
-	]);
 
 	const nextItems = extracted.checklistItems.map((item) => {
+		const itemProducts = itemRelevantProducts(item, extracted.affectedProducts);
+		const itemProductTags = itemProducts.flatMap((product) => [
+			product.name,
+			...(product.versionConstraint ? [`${product.name} ${product.versionConstraint}`] : []),
+		]);
+		const matchedByMappedId = item.mappedRuleId ? rules.find((rule) => rule.id === item.mappedRuleId) : undefined;
 		const matched =
-			(item.mappedRuleId ? rules.find((rule) => rule.id === item.mappedRuleId) : undefined) ?? matchRule(item, rules);
+			matchedByMappedId &&
+			(!touchedInCurrentNotice.has(matchedByMappedId.id) ||
+				matchedByMappedId.title.trim().toLowerCase() === item.title.trim().toLowerCase())
+				? matchedByMappedId
+				: matchRule(item, rules, itemProducts, touchedInCurrentNotice);
 		const safeSuggestedProbe =
 			item.suggestedProbeKey && allowedProbes.has(item.suggestedProbeKey) ? item.suggestedProbeKey : null;
-		const nextDescription = buildRuleDescription(item, extracted, sourceFilename);
 
 		if (matched) {
-			const nextTags = mergeTags(parseRuleTags(matched.tags), [
-				"AI自动调整",
-				sourceTag,
-				...extracted.riskTypes,
-				...productTags,
-			]);
+			touchedInCurrentNotice.add(matched.id);
+			const existingUploadedAt = matched.source_uploaded_at ?? 0;
+			// Chronological precedence guard: an older file must never overwrite a rule from a newer file.
+			if (existingUploadedAt > 0 && incomingUploadedAt < existingUploadedAt) {
+				if (!skippedOlderIds.has(matched.id)) {
+					skippedOlderIds.add(matched.id);
+					skippedOlder.push(matched);
+				}
+				const keptProbe = matched.probe_key && allowedProbes.has(matched.probe_key) ? matched.probe_key : null;
+				return {
+					...item,
+					mappedRuleId: matched.id,
+					...(keptProbe ? { suggestedProbeKey: keptProbe } : {}),
+				};
+			}
+
+			const priorFilename =
+				matched.source_filename ||
+				parseRuleTags(matched.tags)
+					.find((tag) => tag.startsWith("来源:"))
+					?.slice(3) ||
+				"";
+			const supersededFilename =
+				noticeId && matched.source_notice_id === noticeId
+					? extractSupersededFilename(matched.description)
+					: priorFilename && priorFilename !== sourceFilename
+						? priorFilename
+						: undefined;
+			const nextDescription = buildRuleDescription(item, itemProducts, sourceFilename, supersededFilename);
+			const retainedExistingTags = retainNonConflictingTags(parseRuleTags(matched.tags), itemProducts);
+			const nextTags = mergeTags(
+				["AI自动调整", sourceTag, ...extracted.riskTypes, ...itemProductTags],
+				retainedExistingTags,
+			);
+			// Latest file wins on probe key when valid & whitelisted; preserve existing valid probe if latest omits one.
 			const nextProbe =
-				matched.probe_key && allowedProbes.has(matched.probe_key) ? matched.probe_key : safeSuggestedProbe;
+				safeSuggestedProbe ?? (matched.probe_key && allowedProbes.has(matched.probe_key) ? matched.probe_key : null);
+			const isAiRule = matched.id.startsWith("ai-rule-");
+			const nextTitle = isAiRule ? item.title.slice(0, 256) : matched.title;
+			const nextCategory = isAiRule ? item.category.slice(0, 256) : matched.category;
+			const nextTagsJson = JSON.stringify(nextTags);
+			const nextSourceNoticeId = noticeId || matched.source_notice_id || "";
 			const changed =
+				matched.title !== nextTitle ||
+				matched.category !== nextCategory ||
 				matched.description !== nextDescription ||
 				matched.probe_key !== nextProbe ||
-				matched.tags !== JSON.stringify(nextTags);
+				matched.tags !== nextTagsJson ||
+				(matched.source_notice_id ?? "") !== nextSourceNoticeId ||
+				(matched.source_filename ?? "") !== sourceFilename ||
+				existingUploadedAt !== incomingUploadedAt;
 			if (changed) {
 				const saved = store.rules.update(matched.id, {
+					title: nextTitle,
+					category: nextCategory,
 					description: nextDescription,
 					probe_key: nextProbe,
-					tags: JSON.stringify(nextTags),
+					tags: nextTagsJson,
+					source_notice_id: nextSourceNoticeId,
+					source_filename: sourceFilename,
+					source_uploaded_at: incomingUploadedAt,
 					updated_at: now,
 				});
 				if (saved) {
@@ -367,10 +606,11 @@ export function syncRulesFromNotice(
 			};
 		}
 
+		const nextDescription = buildRuleDescription(item, itemProducts, sourceFilename);
 		const hash = createHash("sha256").update(`${item.category}\n${item.title}`).digest("hex").slice(0, 12);
 		const candidateId = `ai-rule-${hash}`;
 		const id = rules.some((rule) => rule.id === candidateId) ? `ai-rule-${randomUUID().slice(0, 12)}` : candidateId;
-		const nextTags = mergeTags([], ["AI自动生成", sourceTag, ...extracted.riskTypes, ...productTags]);
+		const nextTags = mergeTags(["AI自动生成", sourceTag, ...extracted.riskTypes, ...itemProductTags], []);
 		const saved = store.rules.create({
 			id,
 			category: item.category.slice(0, 256),
@@ -378,10 +618,14 @@ export function syncRulesFromNotice(
 			description: nextDescription,
 			probe_key: safeSuggestedProbe,
 			tags: JSON.stringify(nextTags),
+			source_notice_id: noticeId,
+			source_filename: sourceFilename,
+			source_uploaded_at: incomingUploadedAt,
 			created_at: now,
 			updated_at: now,
 		});
 		rules.push(saved);
+		touchedInCurrentNotice.add(saved.id);
 		created.push(saved);
 		return {
 			...item,
@@ -399,6 +643,7 @@ export function syncRulesFromNotice(
 			noticeFilename: sourceFilename,
 			created,
 			updated,
+			skippedOlder,
 		},
 	};
 }
@@ -441,14 +686,17 @@ export function syncRulesFromAllNotices(
 	syncedNotices: number;
 	createdCount: number;
 	updatedCount: number;
+	skippedOlderCount: number;
 	created: CheckRule[];
 	updated: CheckRule[];
+	skippedOlder: CheckRule[];
 } {
 	const store = createInspectionStore(db);
 	const rows = collectAllPages((offset) => store.notices.list({ limit: 200, offset }));
-	rows.sort((a, b) => a.created_at - b.created_at);
+	rows.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
 	const created: CheckRule[] = [];
 	const updatedMap = new Map<string, CheckRule>();
+	const skippedOlderMap = new Map<string, CheckRule>();
 	let syncedNotices = 0;
 	for (const notice of rows) {
 		if (allowedNoticeIds && !allowedNoticeIds.has(notice.id)) continue;
@@ -460,21 +708,28 @@ export function syncRulesFromAllNotices(
 			continue;
 		}
 		syncedNotices++;
-		const synced = syncRulesFromNotice(db, parsed, notice.source_filename);
+		const synced = syncRulesFromNotice(db, parsed, notice.source_filename, {
+			noticeId: notice.id,
+			uploadedAt: notice.created_at,
+		});
 		created.push(...synced.adjustment.created);
 		for (const rule of synced.adjustment.updated) updatedMap.set(rule.id, rule);
+		for (const rule of synced.adjustment.skippedOlder) skippedOlderMap.set(rule.id, rule);
 		const nextJson = JSON.stringify(synced.extracted);
 		if (nextJson !== notice.extracted_json && (!allowNoticeUpdateIds || allowNoticeUpdateIds.has(notice.id))) {
 			store.notices.update(notice.id, { extracted_json: nextJson, updated_at: Date.now() });
 		}
 	}
 	const updated = [...updatedMap.values()];
+	const skippedOlder = [...skippedOlderMap.values()];
 	return {
 		syncedNotices,
 		createdCount: created.length,
 		updatedCount: updated.length,
+		skippedOlderCount: skippedOlder.length,
 		created,
 		updated,
+		skippedOlder,
 	};
 }
 
@@ -519,7 +774,7 @@ export async function createNotice(
 		return {
 			record: existing,
 			extracted: storedNoticeSchema.parse(JSON.parse(existing.extracted_json)),
-			ruleAdjustments: { noticeFilename: existing.source_filename, created: [], updated: [] },
+			ruleAdjustments: { noticeFilename: existing.source_filename, created: [], updated: [], skippedOlder: [] },
 		};
 	const parsed = await parseNoticeDocument({ filename, data }, options);
 	const extracted = await extractNotice(parsed, { llm, db, ...(options.signal ? { signal: options.signal } : {}) });
@@ -531,18 +786,22 @@ export async function createNotice(
 		return {
 			record: again,
 			extracted: storedNoticeSchema.parse(JSON.parse(again.extracted_json)),
-			ruleAdjustments: { noticeFilename: again.source_filename, created: [], updated: [] },
+			ruleAdjustments: { noticeFilename: again.source_filename, created: [], updated: [], skippedOlder: [] },
 		};
-	const synced = shouldSyncRules
-		? syncRulesFromNotice(db, extracted, filename)
-		: { extracted, adjustment: { noticeFilename: filename, created: [], updated: [] } };
 	const id = randomUUID();
+	const latestRow = db.prepare("SELECT MAX(created_at) AS latest FROM inspection_notices").get() as
+		| { latest: number | null }
+		| undefined;
+	// Guarantee strictly monotonic upload ordering even for back-to-back uploads within the same millisecond.
+	const now = Math.max(Date.now(), (latestRow?.latest ?? 0) + 1);
+	const synced = shouldSyncRules
+		? syncRulesFromNotice(db, extracted, filename, { noticeId: id, uploadedAt: now })
+		: { extracted, adjustment: { noticeFilename: filename, created: [], updated: [], skippedOlder: [] } };
 	const directory = join(dataDir, "notices", id);
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const safeName = filename.replace(/[^\p{L}\p{N}._-]/gu, "_");
 	const storagePath = join(directory, safeName);
 	writeFileSync(storagePath, data, { flag: "wx", mode: 0o600 });
-	const now = Date.now();
 	const record = createInspectionStore(db).notices.create({
 		id,
 		title: synced.extracted.title,

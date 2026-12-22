@@ -124,7 +124,7 @@ function buildManifest(assemblyName, description, enableVisualStyles) {
 		: "";
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="${assemblyName}" type="win32"/>
+  <assemblyIdentity version="1.1.0.0" processorArchitecture="amd64" name="${assemblyName}" type="win32"/>
   <description>${description}</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -223,8 +223,8 @@ for (const target of targets) {
 1 24 "${manifestName}"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -237,12 +237,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "LingJing Inspect Security Operations"
       VALUE "FileDescription", "${target.description}"
-      VALUE "FileVersion", "1.0.0.0"
+      VALUE "FileVersion", "1.1.0.0"
       VALUE "InternalName", "${target.internalName}"
       VALUE "LegalCopyright", "Copyright (C) 2026 LingJing Inspect Security Operations"
       VALUE "OriginalFilename", "${target.filename}"
       VALUE "ProductName", "LingJing Inspect Endpoint Agent"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "ProductVersion", "1.1.0"
     END
   END
   BLOCK "VarFileInfo"

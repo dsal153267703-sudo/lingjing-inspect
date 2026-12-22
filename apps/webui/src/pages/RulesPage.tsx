@@ -1,5 +1,6 @@
 import { SyncOutlined } from "@ant-design/icons";
 import { Alert, Button, Card, Form, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
+import dayjs from "dayjs";
 import { useCallback, useEffect, useState } from "react";
 import { UploadDropzone } from "../components/FileTransferUI.js";
 import { apiJson, postJson } from "../lib/api.js";
@@ -15,6 +16,9 @@ interface Rule {
 	description: string;
 	probe_key: ProbeKey | null;
 	tags: string;
+	source_notice_id?: string;
+	source_filename?: string;
+	source_uploaded_at?: number;
 	created_at: number;
 }
 
@@ -116,11 +120,16 @@ export function RulesPage({ currentUser }: { currentUser?: ConsoleUserSession | 
 				syncedNotices: number;
 				createdCount: number;
 				updatedCount: number;
+				skippedOlderCount?: number;
 			}>("/api/rules/sync-from-notices", {});
+			const skippedPart =
+				result.skippedOlderCount && result.skippedOlderCount > 0
+					? `，跳过 ${result.skippedOlderCount} 条旧文件冲突规则（保留较新文件规则）`
+					: "";
 			setNotice(
 				result.syncedNotices === 0
 					? "当前暂无已导入的 Word / PDF 通知可供同步"
-					: `已根据 ${result.syncedNotices} 份 Word / PDF 通知自动调整规则库：新增 ${result.createdCount} 条，更新 ${result.updatedCount} 条`,
+					: `已按上传先后同步 ${result.syncedNotices} 份 Word / PDF 通知：新增 ${result.createdCount} 条，更新 ${result.updatedCount} 条${skippedPart}`,
 			);
 			await refresh();
 		} catch (cause) {
@@ -163,7 +172,9 @@ export function RulesPage({ currentUser }: { currentUser?: ConsoleUserSession | 
 
 	const needle = search.trim().toLowerCase();
 	const filtered = rules.filter((rule) =>
-		`${rule.category} ${rule.title} ${rule.description} ${rule.tags}`.toLowerCase().includes(needle),
+		`${rule.category} ${rule.title} ${rule.description} ${rule.tags} ${rule.source_filename ?? ""}`
+			.toLowerCase()
+			.includes(needle),
 	);
 	return (
 		<Space orientation="vertical" size="large" style={{ width: "100%" }}>
@@ -172,7 +183,7 @@ export function RulesPage({ currentUser }: { currentUser?: ConsoleUserSession | 
 					合规检查规则库
 				</Typography.Title>
 				<Typography.Text type="secondary">
-					导入 Word / PDF 排查通知经智能识别后，规则库将自动新增或调整匹配规则，也支持手工维护与离线规则包导入。
+					按文件上传先后自适应合并规则：最新上传文件与旧文件规则冲突时优先采用新文件规则，旧文件中未被覆盖的规则完整保留；同时支持手工维护与离线规则包导入。
 				</Typography.Text>
 			</div>
 			{error && <Alert type="error" showIcon title={error} closable onClose={() => setError("")} />}
@@ -232,13 +243,23 @@ export function RulesPage({ currentUser }: { currentUser?: ConsoleUserSession | 
 							render: (value: string, rule: Rule) => {
 								const ruleTags = tags(rule.tags);
 								const isAiSynced = ruleTags.includes("AI自动调整") || ruleTags.includes("AI自动生成");
-								const sourceTag = ruleTags.find((tag) => tag.startsWith("来源:"));
+								const sourceFile =
+									rule.source_filename?.trim() || ruleTags.find((tag) => tag.startsWith("来源:"))?.slice(3) || "";
+								const sourceTime =
+									rule.source_uploaded_at && rule.source_uploaded_at > 0
+										? dayjs(rule.source_uploaded_at).format("YYYY-MM-DD HH:mm")
+										: "";
 								return (
 									<Space orientation="vertical" size={3}>
 										<Space wrap size={6}>
 											<strong>{value}</strong>
 											{isAiSynced && <Tag color="purple">AI 自动调整</Tag>}
-											{sourceTag && <Tag color="cyan">{sourceTag}</Tag>}
+											{sourceFile && (
+												<Tag color="cyan">
+													最新来源：{sourceFile}
+													{sourceTime ? ` · ${sourceTime}` : ""}
+												</Tag>
+											)}
 										</Space>
 										<Typography.Text type="secondary" style={{ fontSize: 12, whiteSpace: "pre-line" }}>
 											{rule.description}

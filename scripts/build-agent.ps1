@@ -149,7 +149,7 @@ $winEnrollExample = @'
   "certPin": "请替换为管理端TLS证书64位小写SHA-256指纹",
   "deviceSecret": "请替换为在管理端「预登记终端」生成的Base64设备密钥",
   "bootId": "boot-win-host-01",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "guardIpc": "\\\\.\\pipe\\SentinelAgent-guard",
   "controlIpc": "\\\\.\\pipe\\SentinelAgent-control",
   "auditPath": "C:\\ProgramData\\SentinelAgent\\audit.wal"
@@ -163,7 +163,7 @@ $linuxEnrollExample = @'
   "certPin": "请替换为管理端TLS证书64位小写SHA-256指纹",
   "deviceSecret": "请替换为在管理端「预登记终端」生成的Base64设备密钥",
   "bootId": "boot-linux-host-01",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "guardIpc": "/run/sentinel-agent/guard/guard.sock",
   "controlIpc": "/run/sentinel-agent/control.sock",
   "auditPath": "/var/lib/sentinel-agent/audit.wal"
