@@ -46,7 +46,7 @@ describe("single sentinel.db schema", () => {
 		}
 	});
 
-	it("initializes all 18 tables, foreign keys, indexes and immutable-audit triggers", () => {
+	it("initializes all 22 tables, foreign keys, indexes and immutable-audit triggers", () => {
 		const db = openDatabase(":memory:");
 		try {
 			const tables = db
@@ -55,6 +55,10 @@ describe("single sentinel.db schema", () => {
 				.map((row) => String(row.name));
 			expect(tables).toEqual([
 				"agent_audit_events",
+				"agent_job_outputs",
+				"agent_job_sequences",
+				"agent_job_tombstones",
+				"agent_jobs",
 				"agent_tokens",
 				"business_systems",
 				"campaign_dispatches",
@@ -67,6 +71,7 @@ describe("single sentinel.db schema", () => {
 				"inspection_notices",
 				"inspection_reports",
 				"inspection_results",
+				"llm_task_checkpoints",
 				"remediation_logs",
 				"remediation_tasks",
 				"sbom_components",
@@ -76,6 +81,17 @@ describe("single sentinel.db schema", () => {
 			expect(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys).toBe(1);
 			const expectedForeignKeys: Record<string, string[]> = {
 				agent_audit_events: [],
+				agent_job_outputs: [],
+				agent_job_sequences: [],
+				agent_job_tombstones: [],
+				agent_jobs: [
+					"agent_id:check_agents:CASCADE",
+					"campaign_id:inspection_campaigns:CASCADE",
+					"checklist_item_id:checklist_items:CASCADE",
+					"dispatch_id:campaign_dispatches:CASCADE",
+					"remediation_task_id:remediation_tasks:CASCADE",
+					"system_id:business_systems:CASCADE",
+				],
 				agent_tokens: ["default_system_id:business_systems:SET NULL"],
 				business_systems: [],
 				campaign_dispatches: [
@@ -98,6 +114,7 @@ describe("single sentinel.db schema", () => {
 					"dispatch_id:campaign_dispatches:CASCADE",
 					"system_id:business_systems:CASCADE",
 				],
+				llm_task_checkpoints: [],
 				remediation_logs: ["task_id:remediation_tasks:CASCADE"],
 				remediation_tasks: [
 					"campaign_id:inspection_campaigns:CASCADE",
@@ -136,13 +153,30 @@ describe("single sentinel.db schema", () => {
 					"idx_dispatch_cmp",
 					"idx_results_triage",
 					"idx_rem_due",
+					"idx_llm_ckpt_status",
+					"idx_llm_ckpt_target",
+					"idx_agent_jobs_agent_status",
+					"idx_agent_jobs_campaign",
+					"idx_agent_jobs_agent_due",
+					"idx_agent_job_outputs_agent",
+					"idx_agent_job_tombstones_agent",
+					"idx_agent_job_tombstones_state",
 				]),
 			);
 			const triggers = db
 				.prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")
 				.all()
 				.map((row) => String(row.name));
-			expect(triggers).toEqual(["trg_audit_no_delete", "trg_audit_no_update"]);
+			expect(triggers).toEqual([
+				"trg_agent_job_outputs_no_delete",
+				"trg_agent_job_outputs_no_update",
+				"trg_agent_job_tombstones_capture_once",
+				"trg_agent_job_tombstones_no_delete",
+				"trg_agent_jobs_no_retired_reqid",
+				"trg_agent_jobs_preserve_receipt",
+				"trg_audit_no_delete",
+				"trg_audit_no_update",
+			]);
 			expect(() =>
 				db
 					.prepare(

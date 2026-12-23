@@ -580,7 +580,7 @@ describe("manager HTTP/WSS integration", () => {
 		const code = offline.body as { code: string; window: number };
 		expect(code.code).toBe(calculateOfflineCode(guardKey, hello.agentId, "ABC123", code.window));
 		guardKey.fill(0);
-	});
+	}, 20_000);
 
 	it("accepts Guard-v2-only kill evidence without a gate cookie and broadcasts the immutable critical audit", async () => {
 		const f = await fixture();

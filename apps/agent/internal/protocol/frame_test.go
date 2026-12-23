@@ -33,7 +33,7 @@ func TestSharedWireFixtures(t *testing.T) {
 	if err := json.Unmarshal(data, &fixtures); err != nil {
 		t.Fatal(err)
 	}
-	if len(fixtures.Up) != 9 || len(fixtures.Down) != 6 {
+	if len(fixtures.Up) != 10 || len(fixtures.Down) != 7 {
 		t.Fatalf("unexpected fixture count: up=%d down=%d", len(fixtures.Up), len(fixtures.Down))
 	}
 	for _, raw := range fixtures.Up {
@@ -245,5 +245,17 @@ func TestUpstreamCodecLimitsAndCompatibility(t *testing.T) {
 		if b, err := EncodeUp(f); err == nil {
 			t.Fatalf("accepted %T: %s", f, b)
 		}
+	}
+}
+
+func TestSBOMStreamBudgetMatchesManagerAndRejectsOverflow(t *testing.T) {
+	if MaxStreamBytes != 32<<20 {
+		t.Fatalf("Agent stream budget %d no longer matches manager SBOM limit", MaxStreamBytes)
+	}
+	if _, err := EncodeUp(SBOMReport{T: "sbom_report", ReqID: "boundary", TotalBytes: MaxStreamBytes}); err != nil {
+		t.Fatalf("rejected exact manager SBOM boundary: %v", err)
+	}
+	if _, err := EncodeUp(SBOMReport{T: "sbom_report", ReqID: "overflow", TotalBytes: MaxStreamBytes + 1}); err == nil {
+		t.Fatal("accepted SBOM report exceeding manager stream budget")
 	}
 }

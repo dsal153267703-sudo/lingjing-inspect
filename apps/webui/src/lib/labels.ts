@@ -16,6 +16,7 @@ export const AUDIT_EVENT_LABELS: Record<string, string> = {
 	exit_permit_issued: "退出许可已签发，等待 Guard 确认",
 	abnormal_exit_attempt: "未授权退出拦截",
 	abnormal_offline: "异常离线",
+	agent_job_result_quarantined: "任务结果已隔离，待管理员核查",
 	exit_authorized: "已授权退出",
 	offline_exit_reported: "离线退出补报",
 	offline_exit_historical_verified: "历史离线退出已核验",
@@ -118,7 +119,8 @@ export type ReadOnlyProbeKey =
 	| "port_listen_check"
 	| "software_inventory_search"
 	| "config_audit"
-	| "file_indicator_check";
+	| "file_indicator_check"
+	| "readonly_command";
 
 export const ALL_SBOM_SCOPES: SbomScope[] = [
 	"os_pkg",
@@ -147,6 +149,8 @@ export function probeKeyLabel(probeKey: string | null | undefined): string {
 			return "运行进程与参数核查";
 		case "config_grep":
 			return "系统配置只读检索";
+		case "readonly_command":
+			return "受限只读命令模板（需审核）";
 		default:
 			return "仅人工核查";
 	}
@@ -188,6 +192,7 @@ export const ALL_PROBE_OPTIONS: Array<{ value: ReadOnlyProbeKey; label: string }
 	{ value: "port_listen_check", label: probeKeyLabel("port_listen_check") },
 	{ value: "process_cmdlines", label: probeKeyLabel("process_cmdlines") },
 	{ value: "config_grep", label: probeKeyLabel("config_grep") },
+	{ value: "readonly_command", label: probeKeyLabel("readonly_command") },
 ];
 
 export const SERVICE_VERSION_OPTIONS: Array<{ value: string; label: string }> = [
@@ -238,6 +243,30 @@ export const SERVICE_VERSION_OPTIONS: Array<{ value: string; label: string }> = 
 	{ value: "prometheus", label: "Prometheus 监控 (prometheus)" },
 	{ value: "git", label: "Git 客户端 (git)" },
 	{ value: "curl", label: "curl 工具 (curl)" },
+	{ value: "spring-boot", label: "Spring Boot 框架 (零停服采集，版本需复核)" },
+	{ value: "spring-framework", label: "Spring Framework (零停服采集，版本需复核)" },
+	{ value: "struts2", label: "Apache Struts2 (零停服采集，版本需复核)" },
+	{ value: "shiro", label: "Apache Shiro (零停服采集，版本需复核)" },
+	{ value: "fastjson", label: "Alibaba Fastjson (零停服采集，版本需复核)" },
+	{ value: "log4j2", label: "Apache Log4j2 (零停服采集，版本需复核)" },
+	{ value: "jackson", label: "Jackson Databind (零停服采集，版本需复核)" },
+	{ value: "undertow", label: "Undertow 容器 (零停服采集，版本需复核)" },
+	{ value: "druid", label: "Alibaba Druid (零停服采集，版本需复核)" },
+	{ value: "mybatis", label: "MyBatis 框架 (零停服采集，版本需复核)" },
+	{ value: "django", label: "Django 框架 (零停服采集，版本需复核)" },
+	{ value: "flask", label: "Flask 框架 (零停服采集，版本需复核)" },
+	{ value: "fastapi", label: "FastAPI 框架 (零停服采集，版本需复核)" },
+	{ value: "express", label: "Express.js 框架 (零停服采集，版本需复核)" },
+	{ value: "nextjs", label: "Next.js 框架 (零停服采集，版本需复核)" },
+	{ value: "nuxtjs", label: "Nuxt.js 框架 (零停服采集，版本需复核)" },
+	{ value: "vue", label: "Vue.js 框架 (零停服采集，版本需复核)" },
+	{ value: "react", label: "React 框架 (零停服采集，版本需复核)" },
+	{ value: "thinkphp", label: "ThinkPHP 框架 (零停服采集，版本需复核)" },
+	{ value: "laravel", label: "Laravel 框架 (零停服采集，版本需复核)" },
+	{ value: "symfony", label: "Symfony 框架 (零停服采集，版本需复核)" },
+	{ value: "wordpress", label: "WordPress CMS (零停服采集，版本需复核)" },
+	{ value: "aspnetcore", label: "ASP.NET Core (零停服采集，版本需复核)" },
+	{ value: "gin", label: "Go Gin 框架 (零停服采集，版本需复核)" },
 ];
 
 export const CONFIG_GREP_OPTIONS: Array<{ value: string; label: string }> = [

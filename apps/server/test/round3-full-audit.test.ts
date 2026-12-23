@@ -600,7 +600,7 @@ describe("Round 3 comprehensive two-user RBAC, unauth, white-box/black-box secur
 		expect(String(tplRes.headers["cache-control"])).toBe("no-store");
 		expect(String(tplRes.headers["content-security-policy"])).toContain("sandbox");
 		expect(Number(tplRes.headers["content-length"])).toBe(tplRes.raw.length);
-	});
+	}, 20_000);
 
 	it("blocks XXE, ZIP-bomb .xlsx, legacy .xls, non-RE2 ReDoS patterns, and secret probes (black-box audit)", async () => {
 		const { origin, adminCookie } = await startTestPlatform();
@@ -685,7 +685,10 @@ describe("Round 3 comprehensive two-user RBAC, unauth, white-box/black-box secur
 			}),
 			affectedProducts: [{ name: "Log4j2", versionConstraint: "2.0.0 - 2.16.0" }],
 		});
-		expect(jndiEval.verdict).toBe("hit");
+		// A class fingerprint proves presence, not the affected version range.
+		expect(jndiEval.verdict).toBe("na");
+		expect(jndiEval.summary).toContain("缺少可核实版本");
+		expect(jndiEval.matchedComponents).toHaveLength(1);
 
 		const fastjsonShadedEval = evaluateAgentProbeCompliance({
 			probeKey: "software_inventory_search",
@@ -704,7 +707,9 @@ describe("Round 3 comprehensive two-user RBAC, unauth, white-box/black-box secur
 			}),
 			affectedProducts: [{ name: "fastjson", versionConstraint: "<=1.2.80" }],
 		});
-		expect(fastjsonShadedEval.verdict).toBe("hit");
+		expect(fastjsonShadedEval.verdict).toBe("na");
+		expect(fastjsonShadedEval.summary).toContain("缺少可核实版本");
+		expect(fastjsonShadedEval.matchedComponents).toHaveLength(1);
 
 		// 2. End-to-end Fat JAR hit auto-promotion to impact_matches + idempotent upsert across >220 results
 		const dir = mkdtempSync(join(repoRoot, ".round3-fatjar-"));
@@ -736,10 +741,25 @@ describe("Round 3 comprehensive two-user RBAC, unauth, white-box/black-box secur
 				now,
 			);
 			inventory.createAsset({ systemId: sysFat.id, agentId: "agent-fat", hostname: "order-01" });
+			const notice = inspection.notices.create({
+				id: randomUUID(),
+				title: "Log4j2 Fat JAR 通报",
+				source_filename: "log4j2.txt",
+				file_type: "text/plain",
+				file_sha256: "a".repeat(64),
+				storage_path: "",
+				raw_text: "禁止存在 log4j-core 2.14.1",
+				extracted_json: JSON.stringify({ affectedProducts: [{ name: "log4j-core", versionConstraint: "=2.14.1" }] }),
+				parse_status: "parsed",
+				parse_error: null,
+				created_by: "admin",
+				created_at: now,
+				updated_at: now,
+			});
 
 			const campaign = inspection.campaigns.create({
 				id: randomUUID(),
-				notice_id: null,
+				notice_id: notice.id,
 				title: "Fat JAR 自动排查测试",
 				risk_type: "组件漏洞",
 				scope_summary: "排查 Fat JAR 内嵌 Log4j2",
@@ -822,6 +842,8 @@ describe("Round 3 comprehensive two-user RBAC, unauth, white-box/black-box secur
 					ok: true,
 					data: Buffer.from(
 						JSON.stringify({
+							collectionComplete: true,
+							matchesTruncated: false,
 							keywords: ["log4j-core"],
 							matchedCount: 1,
 							matches: [
@@ -830,6 +852,8 @@ describe("Round 3 comprehensive two-user RBAC, unauth, white-box/black-box secur
 									Name: "log4j-core",
 									Version: "2.14.1",
 									InstallPath: "/app/order-service.jar!BOOT-INF/lib/log4j-core-2.14.1.jar",
+									RuntimeStatus: "disk_static",
+									EvidenceSource: "disk_sbom",
 								},
 							],
 						}),

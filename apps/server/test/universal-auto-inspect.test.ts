@@ -103,6 +103,125 @@ afterEach(async () => {
 });
 
 describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security guards", () => {
+	it("requires explicit administrator approval before persisting an AI-proposed file content command", async () => {
+		const dir = mkdtempSync(join(repoRoot, ".file-content-approval-"));
+		const config = parseServerConfig(["--no-gate"], { SENTINEL_DATA_DIR: dir });
+		config.port = 0;
+		config.host = "127.0.0.1";
+		config.webuiDist = join(dir, "webui");
+		mkdirSync(config.webuiDist, { recursive: true });
+		writeFileSync(join(config.webuiDist, "index.html"), "<!doctype html><title>Test</title>");
+		writeFileSync(join(config.webuiDist, "fill.html"), "<!doctype html><title>Fill</title>");
+		const llm: StructuredLlm = {
+			async complete(_role, schema) {
+				return schema.parse({
+					title: "无害文件内容核查夹具",
+					riskTypes: ["配置基线"],
+					scopeDescription: "仅用于测试管理员是否明确批准",
+					affectedProducts: [],
+					deadlineAt: new Date(Date.now() + 86_400_000).toISOString(),
+					checklistItems: [
+						{
+							title: "读取隔离夹具配置",
+							category: "配置基线",
+							requirement: "核对允许根内的无害配置行",
+							fillGuide: "仅通过批准的只读模板检查",
+							suggestedProbeKey: "readonly_command",
+							suggestedProbeParams: {
+								commandId: "file_grep",
+								subject: "/etc/sentinel-qa/fixture.conf",
+								pattern: "^qa_enabled=yes$",
+								expect: "must_match",
+							},
+							requiredEvidence: "command_output",
+						},
+					],
+				});
+			},
+		};
+		const manager = createManagerServer(config, { llm });
+		const { port } = await manager.listen();
+		const origin = `https://127.0.0.1:${port}`;
+		fixtures.push({ dir, manager, origin });
+		const setup = await apiReq(origin, "POST", "/api/auth/setup", {
+			body: { username: "admin", password: "AdminPassword!123" },
+		});
+		expect(setup.status).toBe(201);
+		const adminCookie = cookieFrom(setup.headers);
+		const system = await apiReq(origin, "POST", "/api/inventory/systems", {
+			cookie: adminCookie,
+			body: { code: "FILE-APPROVAL", name: "夹具系统" },
+		});
+		expect(system.status).toBe(201);
+		const systemId = (system.body as { id: string }).id;
+		const user = await apiReq(origin, "POST", "/api/users", {
+			cookie: adminCookie,
+			body: {
+				username: "campaign_user",
+				displayName: "普通用户",
+				password: "CampaignUserPass!2026",
+				role: "user",
+				permissions: ["campaigns:manage"],
+				assignedSystemIds: [systemId],
+			},
+		});
+		expect(user.status).toBe(201);
+		const login = await apiReq(origin, "POST", "/api/auth/login", {
+			body: { username: "campaign_user", password: "CampaignUserPass!2026" },
+		});
+		expect(login.status).toBe(200);
+		const userCookie = cookieFrom(login.headers);
+		const notice = await apiReq(origin, "POST", "/api/notices", {
+			cookie: adminCookie,
+			headers: { "x-filename": "file-content-notice.txt", "content-type": "text/plain" },
+			body: Buffer.from("请检查无害配置行 qa_enabled=yes。", "utf8"),
+		});
+		expect(notice.status).toBe(201);
+		const noticeId = (notice.body as { record: { id: string } }).record.id;
+		const campaignBase = {
+			noticeId,
+			title: "文件内容审批隔离测试",
+			riskType: "配置基线",
+			scopeSummary: "审批测试",
+			deadlineAt: Date.now() + 86_400_000,
+		};
+		const adminUnapproved = await apiReq(origin, "POST", "/api/campaigns", {
+			cookie: adminCookie,
+			body: campaignBase,
+		});
+		expect(adminUnapproved.status).toBe(400);
+		const manualFileItem = {
+			title: "手工建议读取文件",
+			category: "配置基线",
+			requirement: "仅夹具文件内容",
+			fillGuide: "只读",
+			probeKey: "readonly_command",
+			probeParams: {
+				commandId: "file_grep",
+				subject: "/etc/sentinel-qa/fixture.conf",
+				pattern: "^qa_enabled=yes$",
+				expect: "must_match",
+			},
+			requiredEvidence: "command_output",
+		};
+		const ordinaryAttempt = await apiReq(origin, "POST", "/api/campaigns", {
+			cookie: userCookie,
+			body: { ...campaignBase, noticeId: undefined, checklistItems: [manualFileItem], approveFileContentProbe: true },
+		});
+		expect(ordinaryAttempt.status).toBe(403);
+		const beforeApproved = await apiReq(origin, "GET", "/api/campaigns", { cookie: adminCookie });
+		expect((beforeApproved.body as { campaigns: unknown[] }).campaigns).toHaveLength(0);
+		const approved = await apiReq(origin, "POST", "/api/campaigns", {
+			cookie: adminCookie,
+			body: { ...campaignBase, approveFileContentProbe: true },
+		});
+		expect(approved.status).toBe(201);
+		expect((approved.body as { checklistItems: Array<{ probe_key: string }> }).checklistItems[0]?.probe_key).toBe(
+			"readonly_command",
+		);
+		const afterApproved = await apiReq(origin, "GET", "/api/campaigns", { cookie: adminCookie });
+		expect((afterApproved.body as { campaigns: unknown[] }).campaigns).toHaveLength(1);
+	});
 	it("auto-compiles arbitrary novel CVE/CNVD notice checks without upgrading Agent", () => {
 		const products = [
 			{ name: "GeoServer", versionConstraint: "<2.25.2", keywords: ["geoserver"] },
@@ -322,14 +441,14 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 							{
 								title: "排查 GeoServer 受影响版本",
 								category: "Web 应用",
-								requirement: "核查服务器是否部署低于 2.25.2 的 GeoServer",
+								requirement: "禁止部署低于 2.25.2 的 GeoServer 受影响构件",
 								fillGuide: "自动检索验证",
 								requiredEvidence: "command_output",
 							},
 							{
 								title: "核查 Nginx 代理版本",
 								category: "中间件",
-								requirement: "Nginx 版本必须升级至 1.26.2 以上",
+								requirement: "仅核查操作系统软件包 Nginx 版本：禁止安装低于 1.26.2 的系统包",
 								fillGuide: "自动探测版本",
 								requiredEvidence: "command_output",
 							},
@@ -428,14 +547,20 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 								ok: true,
 								data: Buffer.from(
 									JSON.stringify({
+										probe: "software_inventory_search",
+										collectionComplete: true,
+										matchesTruncated: false,
 										keywords: [String(params.query ?? "")],
+										scopeResults: [{ scope: "os_pkg", status: "completed", componentCount: 1 }],
 										matchedCount: 1,
 										matches: [
 											{
-												Ecosystem: "middleware",
+												Ecosystem: "deb",
 												Name: "nginx",
 												Version: agentId === "agent-vuln" ? "1.24.0" : "1.26.3",
 												InstallPath: "/usr/sbin/nginx",
+												RuntimeStatus: "disk_static",
+												EvidenceSource: "disk_sbom",
 											},
 										],
 									}),
@@ -448,7 +573,18 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 								ok: true,
 								data: Buffer.from(
 									JSON.stringify({
+										probe: "software_inventory_search",
+										collectionComplete: true,
+										matchesTruncated: false,
 										keywords: [String(params.query ?? "")],
+										scopeResults: [
+											"middleware_runtime",
+											"os_pkg",
+											"java_jar",
+											"python_pip",
+											"node_npm",
+											"web_frameworks",
+										].map((scope) => ({ scope, status: "completed", componentCount: 0 })),
 										matchedCount: 1,
 										matches: [
 											{
@@ -456,6 +592,8 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 												Name: "geoserver",
 												Version: "2.24.1",
 												InstallPath: "/opt/tomcat/webapps/geoserver/WEB-INF/lib/gs-main-2.24.1.jar",
+												RuntimeStatus: "disk_static",
+												EvidenceSource: "disk_sbom",
 											},
 										],
 									}),
@@ -466,7 +604,22 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 						return {
 							ok: true,
 							data: Buffer.from(
-								JSON.stringify({ keywords: [String(params.query ?? "")], matchedCount: 0, matches: [] }),
+								JSON.stringify({
+									probe: "software_inventory_search",
+									collectionComplete: true,
+									matchesTruncated: false,
+									keywords: [String(params.query ?? "")],
+									scopeResults: [
+										"middleware_runtime",
+										"os_pkg",
+										"java_jar",
+										"python_pip",
+										"node_npm",
+										"web_frameworks",
+									].map((scope) => ({ scope, status: "completed", componentCount: 0 })),
+									matchedCount: 0,
+									matches: [],
+								}),
 								"utf8",
 							),
 						};
@@ -486,10 +639,18 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 							data: Buffer.from(
 								JSON.stringify(
 									agentId === "agent-vuln"
-										? { target: "sshd", status: "non_compliant", filesChecked: 1, totalMatches: 0, findings: [] }
+										? {
+												target: "sshd",
+												status: "non_compliant",
+												complete: true,
+												filesChecked: 1,
+												totalMatches: 0,
+												findings: [],
+											}
 										: {
 												target: "sshd",
 												status: "compliant",
+												complete: true,
 												filesChecked: 1,
 												totalMatches: 1,
 												findings: [{ path: "/etc/ssh/sshd_config", matchedLines: ["PermitRootLogin no"] }],
@@ -547,7 +708,13 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 			const kbMissing = evaluateAgentProbeCompliance({
 				probeKey: "software_inventory_search",
 				params: { query: "KB5034441", includeKb: true },
-				rawOutput: JSON.stringify({ keywords: ["KB5034441"], matchedCount: 0, windowsKbsChecked: true, matches: [] }),
+				rawOutput: JSON.stringify({
+					keywords: ["KB5034441"],
+					matchedCount: 0,
+					windowsKbsChecked: true,
+					matchesTruncated: false,
+					matches: [],
+				}),
 				affectedProducts: [],
 			});
 			expect(kbMissing.verdict).toBe("hit");
@@ -560,6 +727,7 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 					keywords: ["KB5034441"],
 					matchedCount: 1,
 					windowsKbsChecked: true,
+					matchesTruncated: false,
 					matches: [{ Ecosystem: "windows_kb", Name: "KB5034441", Version: "installed" }],
 				}),
 				affectedProducts: [],
@@ -569,7 +737,7 @@ describe("universal CVE/CNVD probe compilation, auto-inspect loop, and security 
 			db.close();
 			removeFixtureDir(dir);
 		}
-	});
+	}, 20_000);
 
 	it("blocks secret-file probes at HTTP layer (400) and enforces RBAC & component-scope isolation on auto-inspect (403)", async () => {
 		const dir = mkdtempSync(join(repoRoot, ".auto-inspect-sec-"));

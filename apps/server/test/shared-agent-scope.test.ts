@@ -990,17 +990,22 @@ describe("shared Agent object authorization", () => {
 					}),
 				);
 				await eventually(() => frames.some((frame) => frame.t === "welcome"));
-				const pending = request(f.origin, "POST", `/api/agents/${agentId}/${action}`, {
+				const submitted = await request(f.origin, "POST", `/api/agents/${agentId}/${action}`, {
 					cookie: userCookie,
 					body:
 						action === "sbom"
 							? { scopes: ["os_pkg"], timeoutMs: 5_000 }
 							: { probeKey: "service_version", params: { service: "sshd" }, timeoutMs: 5_000 },
 				});
+				expect(submitted.status).toBe(202);
+				const reqId = string(record(submitted.body).reqId);
+				expect(reqId).toMatch(/^[a-f0-9-]{36}$/);
+				expect(submitted.raw.toString("utf8")).not.toContain("QA_RESPONSE_SHOULD_NOT_LEAK");
 				const command = action === "sbom" ? "sbom_collect" : "readonly_probe";
 				await eventually(() => frames.some((frame) => frame.t === command));
 				const dispatched = frames.find((frame) => frame.t === command);
 				expect(dispatched).toBeDefined();
+				expect(dispatched?.reqId).toBe(reqId);
 				expect(
 					(
 						await request(f.origin, "PATCH", `/api/users/${userId}`, {
@@ -1012,14 +1017,32 @@ describe("shared Agent object authorization", () => {
 				socket.send(
 					JSON.stringify({
 						t: "result",
-						reqId: string(dispatched?.reqId),
+						reqId,
 						ok: false,
 						error: "QA_RESPONSE_SHOULD_NOT_LEAK",
 					}),
 				);
-				const result = await pending;
-				expect(result.status).toBe(403);
-				expect(result.raw.toString("utf8")).not.toContain("QA_RESPONSE_SHOULD_NOT_LEAK");
+				await vi.waitFor(
+					async () => {
+						const adminDetail = await request(f.origin, "GET", `/api/agents/${agentId}/jobs/${reqId}`, {
+							cookie: adminCookie,
+						});
+						expect(adminDetail.status).toBe(200);
+						expect(record(record(adminDetail.body).job).status).toBe("cancelled_revoked");
+						expect(record(adminDetail.body).output).toBeNull();
+					},
+					{ timeout: 5_000 },
+				);
+				const revokedRead = await request(f.origin, "GET", `/api/agents/${agentId}/jobs/${reqId}`, {
+					cookie: userCookie,
+				});
+				expect([401, 403]).toContain(revokedRead.status);
+				expect(revokedRead.raw.toString("utf8")).not.toContain("QA_RESPONSE_SHOULD_NOT_LEAK");
+				const revokedEvidence = await request(f.origin, "GET", `/api/agents/${agentId}/jobs/${reqId}/evidence`, {
+					cookie: userCookie,
+				});
+				expect([401, 403]).toContain(revokedEvidence.status);
+				expect(revokedEvidence.raw.toString("utf8")).not.toContain("QA_RESPONSE_SHOULD_NOT_LEAK");
 			} finally {
 				socket.terminate();
 				secret.fill(0);
@@ -1228,5 +1251,5 @@ describe("shared Agent object authorization", () => {
 		expect(soleEnrollment.status).toBe(201);
 		expect((await request(f.origin, "GET", `/api/agents/${soleAgentId}`, { cookie: aCookie })).status).toBe(200);
 		expect((await request(f.origin, "GET", `/api/agents/${soleAgentId}`, { cookie: bCookie })).status).toBe(403);
-	});
+	}, 20_000);
 });

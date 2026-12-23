@@ -22,8 +22,8 @@ function loadGoWireFixtures(): SharedWireFrames {
 describe("Go and TypeScript endpoint wire contract", () => {
 	it("decodes every Go-owned uplink and downlink fixture with the strict TS schemas", () => {
 		const frames = loadGoWireFixtures();
-		expect(frames.up).toHaveLength(9); // exit_verify has online and offline variants.
-		expect(frames.down).toHaveLength(6);
+		expect(frames.up).toHaveLength(10); // exit_verify (online/offline) and result (legacy + sha256 verified)
+		expect(frames.down).toHaveLength(7); // includes job_ack for zero-error job delivery
 		for (const frame of frames.up) {
 			const encoded = encodeAgentFrame(frame);
 			expect(encoded.ok).toBe(true);

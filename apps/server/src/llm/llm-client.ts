@@ -17,6 +17,10 @@ export type { ModelRole } from "./model-library.js";
 export interface CompletionOptions {
 	signal?: AbortSignal;
 	maxTokens?: number;
+	/** Transient disconnect/5xx retry count per JSON attempt (default 2). */
+	networkRetries?: number;
+	/** Base backoff delay in ms between transient network retries (default 300). */
+	retryDelayMs?: number;
 }
 export interface ModelConnectionResult {
 	ok: boolean;
@@ -306,6 +310,58 @@ export async function testModelConnection(model: ModelEntry, signal?: AbortSigna
 	}
 }
 
+const TRANSIENT_ERROR_CODES = new Set([
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"ETIMEDOUT",
+	"EPIPE",
+	"EAI_AGAIN",
+	"ENOTFOUND",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"UND_ERR_SOCKET",
+]);
+
+/**
+ * Classify whether an error represents an intranet LLM outage / network drop / gateway timeout
+ * (resumable from checkpoint) rather than a permanent schema, config, or authorization failure.
+ */
+export function isLlmTransientDisconnectError(error: unknown): boolean {
+	if (!error) return false;
+	if (error instanceof ModelHttpError) {
+		return error.status === 408 || error.status === 429 || error.status >= 500;
+	}
+	if (error instanceof Error) {
+		if (error.message.startsWith("No private model configured")) return false;
+		if (error.message.startsWith("Invalid model")) return false;
+		if (error.message.startsWith("Model JSON validation failed")) return false;
+		if (error.name === "TimeoutError") return true;
+		const code = (error as NodeJS.ErrnoException).code;
+		if (typeof code === "string" && TRANSIENT_ERROR_CODES.has(code)) return true;
+		return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|socket hang up|Model request failed:|Model returned invalid JSON|timed?\s*out|disconnected|offline|unavailable|bad gateway|gateway timeout|service unavailable|\b(?:408|429|502|503|504)\b/i.test(
+			error.message,
+		);
+	}
+	return false;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+	if (ms <= 0) return;
+	if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
+	await new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal?.reason ?? new Error("Aborted"));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 export class LlmClient implements StructuredLlm {
 	readonly #dataDir: string;
 	constructor(dataDir: string) {
@@ -324,13 +380,34 @@ export class LlmClient implements StructuredLlm {
 		if (!model) throw new Error(`No private model configured for ${role}`);
 		const maxTokens = options.maxTokens ?? 8192;
 		if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 8192) throw new Error("Invalid maxTokens");
-		const signal = options.signal
-			? AbortSignal.any([options.signal, AbortSignal.timeout(model.timeoutMs ?? 30_000)])
-			: AbortSignal.timeout(model.timeoutMs ?? 30_000);
+		const maxNetworkRetries = Math.min(Math.max(options.networkRetries ?? 2, 0), 5);
+		const baseRetryDelayMs = Math.min(Math.max(options.retryDelayMs ?? 300, 0), 5000);
+		const perRequestTimeoutMs = model.timeoutMs ?? 30_000;
+		const postWithRetry = async (payload: object): Promise<unknown> => {
+			let lastError: unknown;
+			for (let netAttempt = 0; netAttempt <= maxNetworkRetries; netAttempt++) {
+				options.signal?.throwIfAborted();
+				const attemptSignal = options.signal
+					? AbortSignal.any([options.signal, AbortSignal.timeout(perRequestTimeoutMs)])
+					: AbortSignal.timeout(perRequestTimeoutMs);
+				try {
+					return (await postJson(model, payload, attemptSignal)).data;
+				} catch (error) {
+					lastError = error;
+					if (options.signal?.aborted) throw error;
+					if (netAttempt >= maxNetworkRetries || !isLlmTransientDisconnectError(error)) {
+						throw error;
+					}
+					const delay = Math.min(baseRetryDelayMs * 2 ** netAttempt, 3000);
+					await sleepWithAbort(delay, options.signal);
+				}
+			}
+			throw lastError;
+		};
 		let failure = "";
 		let useResponseFormat = true;
 		for (let attempt = 0; attempt < 3; attempt++) {
-			signal.throwIfAborted();
+			options.signal?.throwIfAborted();
 			const body = {
 				model: model.modelId,
 				messages: [
@@ -346,22 +423,16 @@ export class LlmClient implements StructuredLlm {
 			};
 			let replyData: unknown;
 			try {
-				replyData = (await postJson(model, body, signal)).data;
+				replyData = await postWithRetry(body);
 			} catch (error) {
 				if (useResponseFormat && error instanceof ModelHttpError && error.status === 400) {
 					useResponseFormat = false;
-					replyData = (
-						await postJson(
-							model,
-							{
-								model: model.modelId,
-								messages: body.messages,
-								temperature: 0,
-								max_tokens: maxTokens,
-							},
-							signal,
-						)
-					).data;
+					replyData = await postWithRetry({
+						model: model.modelId,
+						messages: body.messages,
+						temperature: 0,
+						max_tokens: maxTokens,
+					});
 				} else {
 					throw error;
 				}

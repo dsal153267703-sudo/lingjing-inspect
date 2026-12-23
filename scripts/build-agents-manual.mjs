@@ -30,12 +30,12 @@ const specs = [
 	{
 		id: "signature",
 		file: "05-windows-pe-signature.png",
-		caption: "Windows 灵镜探针 Authenticode SHA-256 数字签名属性实拍（消除系统误报）",
+		caption: "Windows 灵镜探针 Authenticode SHA-256 数字签名属性示例；仍须按目标环境验证安全软件兼容性",
 	},
 	{
 		id: "detail",
 		file: "06-agents-detail-modal.png",
-		caption: "「终端详情」弹窗：8 类全维度实时采集（含 Fat JAR 深度解析）与 7 类通用免升级只读核查",
+		caption: "「终端详情」弹窗：资产采集与只读核查入口；版本和覆盖率须按证据等级复核",
 	},
 ];
 

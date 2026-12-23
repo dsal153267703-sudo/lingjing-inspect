@@ -3,6 +3,7 @@
  * automated compliance evaluator shared across notice extraction, campaign dispatch,
  * and server-driven auto-inspection.
  */
+import { createHash } from "node:crypto";
 import type { ProbeKey } from "../endpoint/agent-gateway.js";
 import { type AffectedProduct, componentMatchConfidence, satisfiesVersion } from "./sbom-matcher.js";
 
@@ -17,6 +18,7 @@ export const ALLOWED_PROBE_KEYS = new Set<ProbeKey>([
 	"software_inventory_search",
 	"config_audit",
 	"file_indicator_check",
+	"readonly_command",
 ]);
 
 export const ALLOWED_SERVICE_ALIASES = new Set([
@@ -67,6 +69,32 @@ export const ALLOWED_SERVICE_ALIASES = new Set([
 	"git",
 	"curl",
 	"sudo",
+	// Live zero-downtime framework aliases
+	"spring-boot",
+	"spring-framework",
+	"springframework",
+	"struts2",
+	"shiro",
+	"fastjson",
+	"log4j2",
+	"jackson",
+	"undertow",
+	"druid",
+	"mybatis",
+	"django",
+	"flask",
+	"fastapi",
+	"express",
+	"nextjs",
+	"nuxtjs",
+	"vue",
+	"react",
+	"thinkphp",
+	"laravel",
+	"symfony",
+	"wordpress",
+	"aspnetcore",
+	"gin",
 ]);
 
 export const ALLOWED_CONFIG_GREP_ALIASES = new Set([
@@ -95,6 +123,32 @@ const DENIED_SECRET_PATTERN =
 	/(^|[\\/._-])(shadow|gshadow|id_rsa|id_ed25519|id_ecdsa|id_dsa|htpasswd|netrc|pgpass|credentials?|secrets?|master\.key|private|ntds\.dit|sam|security|truststore|keytab|wallet)([\\/._-]|$)|\.(key|pem|pfx|p12|p8|ppk|jks|keystore|kdbx|kdb|keytab|env)$/i;
 const SAFE_CONFIG_TARGET = /^[A-Za-z0-9._-]{1,128}$/;
 const SAFE_FILENAME_GLOB = /^[A-Za-z0-9._*? -]{1,128}$/;
+const SAFE_PACKAGE_SUBJECT = /^[A-Za-z0-9][A-Za-z0-9+._-]{0,127}$/;
+const SAFE_CONFIG_FILENAME =
+	/^(?:[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.(?:conf|cfg|ini|xml|yml|yaml|properties|txt|json|toml|config|defs)|os-release|sshd_config)$/i;
+
+function isAllowedCommandFile(subject: string): boolean {
+	if (
+		subject.length > 512 ||
+		subject.includes("..") ||
+		[...subject].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) ||
+		/[<>|;&`$%]/.test(subject) ||
+		DENIED_SECRET_PATTERN.test(subject)
+	)
+		return false;
+	if (
+		subject.includes("//") ||
+		subject.includes("\\\\") ||
+		subject.split(/[\\/]/).some((part) => part === "." || part === "..")
+	)
+		return false;
+	const linuxRoots = ["/etc", "/opt", "/srv", "/usr/local", "/var/www"];
+	const linux = linuxRoots.some((root) => subject.startsWith(`${root}/`));
+	const windowsRoots = ["C:\\ProgramData", "C:\\Program Files", "C:\\Program Files (x86)"];
+	const windows = windowsRoots.some((root) => subject.toLowerCase().startsWith(`${root.toLowerCase()}\\`));
+	if (!linux && !windows) return false;
+	return SAFE_CONFIG_FILENAME.test(subject.split(/[\\/]/).at(-1) ?? "");
+}
 
 function hasBackreference(pattern: string): boolean {
 	for (let i = 0; i < pattern.length - 1; i += 1) {
@@ -281,6 +335,28 @@ export function validateProbeSpec(probeKey: string | null | undefined, params: u
 			)
 				return null;
 			return record;
+		case "readonly_command":
+			if (record.commandId === "package_version") {
+				return names.length === 2 &&
+					names.includes("subject") &&
+					typeof record.subject === "string" &&
+					SAFE_PACKAGE_SUBJECT.test(record.subject) &&
+					!record.subject.includes("..")
+					? record
+					: null;
+			}
+			if (record.commandId === "file_grep") {
+				if (names.some((name) => !["commandId", "subject", "pattern", "expect"].includes(name))) return null;
+				if (typeof record.subject !== "string" || !isAllowedCommandFile(record.subject)) return null;
+				if (typeof record.pattern !== "string" || !isValidRegex(record.pattern)) return null;
+				if (
+					record.expect !== undefined &&
+					!["must_match", "must_not_match", "report_only"].includes(String(record.expect))
+				)
+					return null;
+				return record;
+			}
+			return null;
 	}
 }
 
@@ -322,6 +398,28 @@ const SERVICE_KEYWORDS: Array<[RegExp, string]> = [
 	[/\btraefik\b/i, "traefik"],
 	[/\bgrafana\b/i, "grafana"],
 	[/\bprometheus\b/i, "prometheus"],
+	[/\bspring[\s-]?boot\b/i, "spring-boot"],
+	[/\bspring[\s-]?(?:framework|webmvc|core)\b/i, "spring-framework"],
+	[/\bstruts\s*2\b/i, "struts2"],
+	[/\b(?:apache\s+)?shiro\b/i, "shiro"],
+	[/\bfastjson2?\b/i, "fastjson"],
+	[/\blog4j\s*2?\b/i, "log4j2"],
+	[/\bjackson(?:-databind)?\b/i, "jackson"],
+	[/\bundertow\b/i, "undertow"],
+	[/\bdruid\b/i, "druid"],
+	[/\bmybatis\b/i, "mybatis"],
+	[/\bdjango\b/i, "django"],
+	[/\bflask\b/i, "flask"],
+	[/\bfastapi\b/i, "fastapi"],
+	[/\bexpress(?:\.js)?\b/i, "express"],
+	[/\bnext\.?js\b/i, "nextjs"],
+	[/\bnuxt\.?js\b/i, "nuxtjs"],
+	[/\bthinkphp\b/i, "thinkphp"],
+	[/\blaravel\b/i, "laravel"],
+	[/\bsymfony\b/i, "symfony"],
+	[/\bwordpress\b/i, "wordpress"],
+	[/\basp\.?net\s*core\b|\baspnetcore\b/i, "aspnetcore"],
+	[/\bgin-gonic\b/i, "gin"],
 	[/\b(?:linux\s*kernel|内核)\b/i, "kernel"],
 ];
 
@@ -408,6 +506,44 @@ export function compileChecklistProbePlan(
 	},
 	affectedProducts: readonly AffectedProduct[],
 ): CompiledProbePlan | null {
+	const combined = `${item.title}\n${item.category}\n${item.requirement}\n${item.fillGuide}`;
+	// A syntactically valid AI suggestion is not necessarily semantically
+	// sufficient. A process-name/file-existence/OS-package probe cannot prove
+	// the version loaded by a running framework. Route these requests through
+	// PID-associated inventory evidence first, which remains NA until verified.
+	const namedFrameworkInItem = hasFrameworkName({ query: combined }, []);
+	if (
+		(namedFrameworkInItem || (/框架|framework/i.test(combined) && hasFrameworkName({}, affectedProducts))) &&
+		/(?:运行|版本|当前|runtime|running|loaded|version)/i.test(combined)
+	) {
+		const terms: string[] = [];
+		const add = (term: string) => {
+			const clean = term.trim().slice(0, 60);
+			if (clean && !terms.some((prior) => prior.toLowerCase() === clean.toLowerCase()) && terms.length < 6) {
+				terms.push(clean);
+			}
+		};
+		for (const product of affectedProducts) {
+			if (
+				hasFrameworkName({ service: product.name }, []) &&
+				(!namedFrameworkInItem ||
+					[product.name, ...(product.keywords ?? [])].some((name) =>
+						combined.toLowerCase().includes(name.toLowerCase()),
+					))
+			)
+				add(product.name);
+		}
+		for (const [pattern, alias] of SERVICE_KEYWORDS) {
+			if (RUNTIME_FRAMEWORK_NAMES.includes(alias) && pattern.test(combined)) add(alias);
+		}
+		for (const alias of RUNTIME_FRAMEWORK_NAMES) {
+			if (new RegExp(`(?:^|[^a-z0-9])${alias}(?:$|[^a-z0-9])`, "i").test(combined)) add(alias);
+		}
+		const query = terms.join(",").slice(0, 250);
+		if (validateProbeSpec("software_inventory_search", { query })) {
+			return { probeKey: "software_inventory_search", probeParams: { query } };
+		}
+	}
 	// 1. Honor valid AI-emitted probeKey + probeParams first.
 	if (item.suggestedProbeKey && item.suggestedProbeParams) {
 		const valid = validateProbeSpec(item.suggestedProbeKey, item.suggestedProbeParams);
@@ -415,8 +551,6 @@ export function compileChecklistProbePlan(
 			return { probeKey: item.suggestedProbeKey as ProbeKey, probeParams: valid };
 		}
 	}
-
-	const combined = `${item.title}\n${item.category}\n${item.requirement}\n${item.fillGuide}`;
 
 	// 2. Windows KB patch requirement -> software_inventory_search with includeKb=true.
 	const kbMatches = [...new Set((combined.match(/\bKB\d{6,8}\b/gi) ?? []).map((s) => s.toUpperCase()))];
@@ -560,6 +694,437 @@ function cleanAgentString(value: unknown, maxLen: number): string {
 const MAX_EVAL_MATCHES = 500;
 const MAX_EVAL_FINDINGS = 100;
 
+function formatLiveProvenance(m: {
+	RuntimeStatus?: string;
+	PID?: number;
+	ProcessName?: string;
+	EvidenceSource?: string;
+	ProcessIdentityVerified?: boolean;
+}): string {
+	const proc = m.PID ? `PID ${m.PID}${m.ProcessName ? `/${m.ProcessName}` : ""}` : m.ProcessName || "运行进程";
+	const source = m.EvidenceSource ? `，来源 ${m.EvidenceSource}` : "";
+	const identity = m.ProcessIdentityVerified ? "，PID 启动标识双读通过" : "，PID 启动标识未证实";
+	if (m.RuntimeStatus === "running_live_verified")
+		return `（${proc} 自报运行版本${source}${identity}；服务端未取得独立内存证明，仅供复核）`;
+	if (m.RuntimeStatus === "running_artifact" || m.RuntimeStatus === "running_live")
+		return `（${proc} 关联构件文件${source}${identity}；不等于进程内已加载版本）`;
+	if (m.RuntimeStatus === "disk_static") return `（磁盘静态构件${source}）`;
+	return "（来源未核实）";
+}
+
+const RUNTIME_FRAMEWORK_NAMES = [
+	"spring-boot",
+	"spring-framework",
+	"spring-cloud",
+	"spring-cloud-gateway",
+	"spring-core",
+	"spring-webmvc",
+	"log4j",
+	"log4j2",
+	"log4j-core",
+	"struts",
+	"struts2",
+	"shiro",
+	"tomcat",
+	"apache-tomcat",
+	"jetty",
+	"weblogic",
+	"tongweb",
+	"nacos",
+	"kafka",
+	"zookeeper",
+	"undertow",
+	"druid",
+	"mybatis",
+	"fastjson",
+	"jackson",
+	"django",
+	"flask",
+	"fastapi",
+	"express",
+	"next",
+	"nextjs",
+	"nuxt",
+	"nuxtjs",
+	"vue",
+	"react",
+	"thinkphp",
+	"laravel",
+	"symfony",
+	"wordpress",
+	"aspnetcore",
+	"gin",
+];
+
+function hasFrameworkName(params: ProbeParams, affectedProducts: readonly AffectedProduct[]): boolean {
+	const names = [params.service, params.query, ...affectedProducts.map((product) => product.name)]
+		.filter((value): value is string => typeof value === "string")
+		.join(" ")
+		.toLowerCase()
+		.replace(/\bspring[\s._-]+boot\b/g, "spring-boot");
+	return RUNTIME_FRAMEWORK_NAMES.some((name) => new RegExp(`(?:^|[^a-z0-9])${name}(?:$|[^a-z0-9])`).test(names));
+}
+
+function isExplicitDeploymentPresenceRule(requirement?: string): boolean {
+	return /(?:禁止|严禁|不得|不允许|不应|不能|必须不|确保不|切勿)(?:存在|部署|安装|包含|含有)|\b(?:must\s+not|should\s+not|do\s+not|no)\s+(?:be\s+)?(?:contain|deploy|install|present|exist)/i.test(
+		requirement ?? "",
+	);
+}
+
+function isExplicitOSPackageRule(requirement?: string): boolean {
+	return /操作系统(?:软件)?包|系统(?:软件)?包|发行版(?:软件)?包|\b(?:os|system)\s+packages?\b|\b(?:rpm|dpkg|apt|yum|dnf)\s+(?:software\s+)?packages?\b/i.test(
+		requirement ?? "",
+	);
+}
+
+function hasCompleteInventoryScopeEvidence(
+	rawParsed: Record<string, unknown>,
+	keywords: readonly string[],
+	requiredScopes: readonly string[],
+): boolean {
+	if (rawParsed.probe !== "software_inventory_search" || rawParsed.collectionComplete !== true) return false;
+	if (!Array.isArray(rawParsed.keywords) || !Array.isArray(rawParsed.scopeResults)) return false;
+	const reportedRawKeywords: readonly unknown[] = rawParsed.keywords;
+	const reportedScopes: readonly unknown[] = rawParsed.scopeResults;
+	const reportedKeywords = new Set(
+		reportedRawKeywords.filter((word): word is string => typeof word === "string").map((word) => word.toLowerCase()),
+	);
+	if (keywords.length === 0 || !keywords.every((word) => reportedKeywords.has(word.toLowerCase()))) return false;
+	return requiredScopes.every((scope) => {
+		const rows = reportedScopes.filter(
+			(row) => isPlainRecord(row) && row.scope === scope && row.status === "completed",
+		);
+		return rows.length === 1;
+	});
+}
+
+const STATIC_INVENTORY_SCOPES = [
+	"middleware_runtime",
+	"os_pkg",
+	"java_jar",
+	"python_pip",
+	"node_npm",
+	"web_frameworks",
+] as const;
+
+function isOSPackageEcosystem(ecosystem: string): boolean {
+	return ["deb", "dpkg", "rpm", "windows_uninstall"].includes(ecosystem.toLowerCase());
+}
+
+function hasDeploymentArtifactEvidence(m: {
+	RuntimeStatus?: string;
+	InstallPath?: string;
+	EvidenceSource?: string;
+}): boolean {
+	if (m.RuntimeStatus !== "disk_static" && m.RuntimeStatus !== "running_artifact") return false;
+	if (!m.EvidenceSource || !m.InstallPath) return false;
+	// A process name, missing path, or relative JAR name is not enough to
+	// identify the deployed bytes that a prohibition rule refers to.
+	return /^(?:[a-z]:[\\/]|\/|\\\\[^\\/]+[\\/])/i.test(m.InstallPath);
+}
+
+function isRuntimeFrameworkRequest(
+	params: ProbeParams,
+	affectedProducts: readonly AffectedProduct[],
+	requirement?: string,
+): boolean {
+	if (/运行中|正在运行|当前运行|运行环境|runtime|running|loaded|加载中/i.test(requirement ?? "")) return true;
+	if (isExplicitDeploymentPresenceRule(requirement)) return false;
+	// A rule such as "forbid any vulnerable Log4j archive" is a disk-presence
+	// check and may legitimately hit. Only a runtime-version request needs the
+	// stronger proof that the process actually loaded that version.
+	return (
+		hasFrameworkName(params, affectedProducts) &&
+		(typeof params.service === "string" || /版本|version/i.test(requirement ?? ""))
+	);
+}
+
+function evaluateInventorySearchJson(
+	rawParsed: Record<string, unknown>,
+	affectedProducts: readonly AffectedProduct[],
+	params: ProbeParams,
+	requirement?: string,
+): ProbeEvaluationResult {
+	const allMatches = Array.isArray(rawParsed.matches) ? rawParsed.matches : [];
+	const rawMatches = allMatches.slice(0, MAX_EVAL_MATCHES);
+	const parsedMatches = rawMatches.filter(isPlainRecord).map((m) => ({
+		Ecosystem: cleanAgentString(m.Ecosystem, 64),
+		Name: cleanAgentString(m.Name, 256),
+		Version: cleanAgentString(m.Version, 128),
+		InstallPath: cleanAgentString(m.InstallPath, 512),
+		RuntimeStatus: cleanAgentString(m.RuntimeStatus, 32),
+		EvidenceSource: cleanAgentString(m.EvidenceSource, 80),
+		PID: typeof m.PID === "number" && Number.isSafeInteger(m.PID) && m.PID > 0 ? m.PID : 0,
+		ProcessName: cleanAgentString(m.ProcessName, 128),
+		ProcessIdentityVerified: m.ProcessIdentityVerified === true,
+	}));
+	// Derive the requested scope from the approved job, not from Agent-supplied text.
+	const keywords =
+		typeof params.query === "string"
+			? params.query
+					.split(/[,;|，；]/)
+					.map((kw) => kw.trim())
+					.filter(Boolean)
+			: [];
+	const windowsKbsChecked = rawParsed.windowsKbsChecked === true;
+	const matchedCount = typeof rawParsed.matchedCount === "number" ? rawParsed.matchedCount : Number.NaN;
+	const matchesComplete =
+		rawParsed.matchesTruncated === false &&
+		allMatches.length <= MAX_EVAL_MATCHES &&
+		parsedMatches.length === allMatches.length &&
+		Number.isSafeInteger(matchedCount) &&
+		matchedCount === allMatches.length;
+	const collectionComplete = rawParsed.collectionComplete === true && matchesComplete;
+	const runtimeFrameworkRequest = isRuntimeFrameworkRequest(params, affectedProducts, requirement);
+	const frameworkNamedQuery = hasFrameworkName(params, affectedProducts);
+	// An Agent response is not an independent proof of JVM loaded classes or
+	// exhaustive framework coverage. Only an explicitly deployment-scoped rule
+	// may turn a vulnerable archive observed on disk into a positive finding.
+	const explicitDeploymentPresenceRule = isExplicitDeploymentPresenceRule(requirement);
+	const explicitOSPackageRule = isExplicitOSPackageRule(requirement);
+	const matches = explicitOSPackageRule
+		? parsedMatches.filter((item) => isOSPackageEcosystem(item.Ecosystem))
+		: parsedMatches;
+	const scopeProvenForClear =
+		collectionComplete &&
+		!runtimeFrameworkRequest &&
+		(explicitOSPackageRule
+			? hasCompleteInventoryScopeEvidence(rawParsed, keywords, ["os_pkg"])
+			: explicitDeploymentPresenceRule &&
+				hasCompleteInventoryScopeEvidence(rawParsed, keywords, STATIC_INVENTORY_SCOPES));
+
+	// Windows KB hotfix compliance check
+	const queriedKbs = keywords.filter((kw) => /^kb\d{6,8}$/i.test(kw)).map((kw) => kw.toUpperCase());
+	if (queriedKbs.length > 0) {
+		if (!windowsKbsChecked || !matchesComplete) {
+			return {
+				verdict: "na",
+				summary: `UNASSESSED_COLLECTED: Windows 补丁核查未完成，不能判定 ${queriedKbs.join("、")} 是否已安装`,
+				matchedComponents: [],
+			};
+		}
+		const installedKbs = new Set(
+			matches.filter((m) => m.Ecosystem === "windows_kb" && m.Name).map((m) => m.Name.toUpperCase()),
+		);
+		const missing = queriedKbs.filter((kb) => !installedKbs.has(kb));
+		if (windowsKbsChecked) {
+			if (missing.length > 0) {
+				return {
+					verdict: "hit",
+					summary: `不符合文档规定：目标 Windows 主机缺少安全补丁 ${missing.join("、")}（已核验系统补丁库）`,
+					matchedComponents: missing.map((kb) => ({ ecosystem: "windows_kb", name: kb, version: "missing" })),
+				};
+			}
+			return {
+				verdict: "clear",
+				summary: `符合文档规定：目标主机已安装要求的安全补丁 ${queriedKbs.join("、")}`,
+				matchedComponents: [],
+			};
+		}
+	}
+
+	if (matches.length === 0) {
+		const canClear = scopeProvenForClear && affectedProducts.length > 0 && !frameworkNamedQuery;
+		return {
+			verdict: canClear ? "clear" : "na",
+			summary: canClear
+				? `符合文档规定：已完成本机只读扫描，未发现受影响的软件/中间件/框架 [${keywords.join(", ")}]`
+				: `UNASSESSED_COLLECTED: 本机采集或运行框架覆盖未获完整证明，不能仅凭空结果判合规 [${keywords.join(", ")}]`,
+			matchedComponents: [],
+		};
+	}
+
+	// Check discovered versions against notice affectedProducts version constraints
+	const vulnerableHits: Array<{
+		ecosystem: string;
+		name: string;
+		version: string;
+		installPath?: string;
+		rule: string;
+		provenance: string;
+	}> = [];
+	const safeObserved: string[] = [];
+	const unversionedHits: Array<{
+		ecosystem: string;
+		name: string;
+		version: string;
+		installPath?: string;
+		provenance: string;
+	}> = [];
+	const associatedObservations: Array<{
+		ecosystem: string;
+		name: string;
+		version: string;
+		installPath?: string;
+		provenance: string;
+	}> = [];
+
+	for (const item of matches) {
+		const compName = item.Name ?? "";
+		const compVer = item.Version ?? "";
+		const compEco = item.Ecosystem ?? "other";
+		const compPath = item.InstallPath ?? "";
+		const provenance = formatLiveProvenance(item);
+		if (!compName) continue;
+
+		if (affectedProducts.length === 0) {
+			unversionedHits.push({
+				ecosystem: compEco,
+				name: compName,
+				version: compVer || "unknown",
+				...(compPath ? { installPath: compPath } : {}),
+				provenance,
+			});
+			continue;
+		}
+		if (
+			runtimeFrameworkRequest ||
+			(!explicitOSPackageRule && !explicitDeploymentPresenceRule) ||
+			(!explicitOSPackageRule && explicitDeploymentPresenceRule && !hasDeploymentArtifactEvidence(item))
+		) {
+			associatedObservations.push({
+				ecosystem: compEco,
+				name: compName,
+				version: compVer || "unknown",
+				...(compPath ? { installPath: compPath } : {}),
+				provenance,
+			});
+			continue;
+		}
+
+		let matchedAnyProduct = false;
+		let isVulnerable = false;
+		for (const product of affectedProducts) {
+			const confidence = componentMatchConfidence(
+				{ name: compName, version: compVer, purl: "", cpe: "", ecosystem: compEco },
+				product,
+			);
+			if (confidence !== null) {
+				matchedAnyProduct = true;
+				isVulnerable = true;
+				vulnerableHits.push({
+					ecosystem: compEco,
+					name: compName,
+					version: compVer,
+					...(compPath ? { installPath: compPath } : {}),
+					rule: product.versionConstraint ? `${product.name} ${product.versionConstraint}` : product.name,
+					provenance,
+				});
+				break;
+			}
+			// Check if name matches product but version is SAFE (outside constraint)
+			const { versionConstraint: _vc, ...nameOnlyProduct } = product;
+			const nameOnlyConfidence = componentMatchConfidence(
+				{ name: compName, version: compVer, purl: "", cpe: "", ecosystem: compEco },
+				nameOnlyProduct,
+			);
+			if (nameOnlyConfidence !== null && product.versionConstraint) {
+				matchedAnyProduct = true;
+				const sat = compVer ? satisfiesVersion(compEco, compVer, product.versionConstraint) : null;
+				if (sat === false) {
+					safeObserved.push(`${compName}@${compVer}${provenance}${compPath ? ` (${compPath})` : ""}`);
+				} else if (sat === null) {
+					unversionedHits.push({
+						ecosystem: compEco,
+						name: compName,
+						version: compVer || "unknown",
+						...(compPath ? { installPath: compPath } : {}),
+						provenance,
+					});
+				}
+			}
+		}
+		if (
+			!matchedAnyProduct &&
+			!isVulnerable &&
+			(compVer === "running" || compVer === "present" || compVer === "shaded-detected")
+		) {
+			unversionedHits.push({
+				ecosystem: compEco,
+				name: compName,
+				version: compVer,
+				...(compPath ? { installPath: compPath } : {}),
+				provenance,
+			});
+		}
+	}
+
+	if (vulnerableHits.length > 0) {
+		const detail = vulnerableHits
+			.slice(0, 8)
+			.map(
+				(h) =>
+					`${h.name}@${h.version}${h.provenance}${h.installPath ? ` [${h.installPath}]` : ""} (触发规则: ${h.rule})`,
+			)
+			.join("；");
+		return {
+			verdict: "hit",
+			summary: `不符合文档规定：本机只读核查发现 ${vulnerableHits.length} 项受影响版本 — ${detail}`,
+			matchedComponents: vulnerableHits.map(({ ecosystem, name, version, installPath }) => ({
+				ecosystem,
+				name,
+				version,
+				...(installPath ? { installPath } : {}),
+			})),
+		};
+	}
+	if (associatedObservations.length > 0) {
+		const detail = associatedObservations
+			.slice(0, 8)
+			.map(
+				(item) => `${item.name}@${item.version}${item.provenance}${item.installPath ? ` [${item.installPath}]` : ""}`,
+			)
+			.join("；");
+		const missingExactVersion = associatedObservations.some((item) =>
+			["unknown", "running", "present", "shaded-detected"].includes(item.version),
+		);
+		return {
+			verdict: "na",
+			summary: `UNASSESSED_COLLECTED: 已发现运行进程关联或磁盘中的框架构件${missingExactVersion ? "，其中缺少可核实版本" : "候选版本"}，但不能在不停服且无运行时证明的条件下确认进程内已加载版本：${detail}`,
+			matchedComponents: associatedObservations.map(({ ecosystem, name, version, installPath }) => ({
+				ecosystem,
+				name,
+				version,
+				...(installPath ? { installPath } : {}),
+			})),
+		};
+	}
+	if (safeObserved.length > 0 && unversionedHits.length === 0) {
+		const canClear = scopeProvenForClear && !frameworkNamedQuery;
+		return {
+			verdict: canClear ? "clear" : "na",
+			summary: canClear
+				? `符合文档规定：实时检测到安全版本 ${safeObserved.slice(0, 6).join("、")}，不在通报受影响版本范围内`
+				: `UNASSESSED_COLLECTED: 检测到当前构件版本 ${safeObserved.slice(0, 6).join("、")}，但本机采集或实际运行框架版本尚未证实，不能排除其他受影响实例`,
+			matchedComponents: [],
+		};
+	}
+	if (unversionedHits.length > 0) {
+		const detail = unversionedHits
+			.slice(0, 6)
+			.map((h) => `${h.name}@${h.version}${h.provenance}${h.installPath ? ` [${h.installPath}]` : ""}`)
+			.join("；");
+		return {
+			verdict: "na",
+			summary: `UNASSESSED_COLLECTED: 检测到目标软件/运行实例，但缺少可核实版本，不能直接判定不合规：${detail}`,
+			matchedComponents: unversionedHits.map(({ ecosystem, name, version, installPath }) => ({
+				ecosystem,
+				name,
+				version,
+				...(installPath ? { installPath } : {}),
+			})),
+		};
+	}
+	const canClear = scopeProvenForClear && !frameworkNamedQuery;
+	return {
+		verdict: canClear ? "clear" : "na",
+		summary: canClear
+			? `符合文档规定：完整本机采集的相关组件均未命中受影响版本条件`
+			: `UNASSESSED_COLLECTED: 本机采集或运行框架版本未获完整证明，不能仅凭现有组件判合规`,
+		matchedComponents: [],
+	};
+}
+
 /**
  * Automatically evaluate a read-only Agent probe response against the Word/PDF
  * notice's affected products / compliance requirements.
@@ -573,6 +1138,149 @@ export function evaluateAgentProbeCompliance(options: {
 }): ProbeEvaluationResult {
 	const { probeKey, params, rawOutput, affectedProducts } = options;
 	const trimmed = rawOutput.trim();
+	if (probeKey === "readonly_command") {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed) as unknown;
+		} catch {
+			return { verdict: "na", summary: "UNASSESSED_COLLECTED: 本机命令未返回结构化证据", matchedComponents: [] };
+		}
+		if (
+			!isPlainRecord(parsed) ||
+			parsed.probe !== "readonly_command" ||
+			parsed.commandId !== params.commandId ||
+			parsed.subject !== params.subject ||
+			parsed.complete !== true
+		) {
+			return {
+				verdict: "na",
+				summary: "UNASSESSED_COLLECTED: 本机命令证据不完整或与下发任务不一致",
+				matchedComponents: [],
+			};
+		}
+		const tool = cleanAgentString(parsed.tool, 64);
+		if (
+			!tool ||
+			typeof parsed.exitCode !== "number" ||
+			!Number.isSafeInteger(parsed.exitCode) ||
+			typeof parsed.stdout !== "string" ||
+			parsed.stdout.length > 1_048_576
+		) {
+			return { verdict: "na", summary: "UNASSESSED_COLLECTED: 缺少本机命令执行记录", matchedComponents: [] };
+		}
+		const outputHash = createHash("sha256").update(parsed.stdout, "utf8").digest("hex");
+		const safePreview = parsed.stdout
+			.split(/\r?\n/)
+			.slice(0, 3)
+			.map((line) =>
+				/password|passwd|token|secret|credential|private.?key|api.?key|authorization|bearer/i.test(line)
+					? "<redacted>"
+					: cleanAgentString(line, 160),
+			)
+			.filter(Boolean)
+			.join(" | ");
+		const executionEvidence = `exit=${parsed.exitCode} sha256=${outputHash}${safePreview ? ` output=${safePreview}` : ""}`;
+		if (params.commandId === "file_grep") {
+			if (
+				(tool !== "grep" && tool !== "findstr") ||
+				(parsed.exitCode !== 0 && parsed.exitCode !== 1) ||
+				parsed.pattern !== params.pattern ||
+				typeof parsed.matched !== "boolean" ||
+				(parsed.matched && (parsed.exitCode !== 0 || parsed.stdout.trim() === "")) ||
+				(!parsed.matched && parsed.stdout.trim() !== "")
+			) {
+				return { verdict: "na", summary: "UNASSESSED_COLLECTED: 文件命令输出与下发规则不一致", matchedComponents: [] };
+			}
+			const expect = params.expect ?? "report_only";
+			const detail = `${tool} 对 ${String(params.subject)} 执行只读内容查询；匹配=${parsed.matched}；${executionEvidence}`;
+			const status =
+				expect === "report_only"
+					? "observed"
+					: (expect === "must_match" ? parsed.matched : !parsed.matched)
+						? "compliant"
+						: "non_compliant";
+			if (parsed.status !== status) {
+				return { verdict: "na", summary: "UNASSESSED_COLLECTED: 文件命令判定与匹配证据不一致", matchedComponents: [] };
+			}
+			if (expect === "report_only") {
+				return { verdict: "na", summary: `UNASSESSED_COLLECTED: ${detail}；规则未指定合规方向`, matchedComponents: [] };
+			}
+			const compliant = expect === "must_match" ? parsed.matched : !parsed.matched;
+			return {
+				verdict: compliant ? "clear" : "hit",
+				summary: `${compliant ? "符合" : "不符合"}文档规定：${detail}`,
+				matchedComponents: [],
+			};
+		}
+		if (params.commandId === "package_version") {
+			if (
+				(tool !== "rpm" && tool !== "dpkg-query" && tool !== "reg") ||
+				parsed.exitCode !== 0 ||
+				parsed.status !== "observed"
+			) {
+				return { verdict: "na", summary: "UNASSESSED_COLLECTED: 软件包版本命令执行记录不一致", matchedComponents: [] };
+			}
+			if (parsed.installed !== true) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: 本机命令未确认软件包 ${String(params.subject)} 已安装`,
+					matchedComponents: [],
+				};
+			}
+			const version = cleanAgentString(parsed.version, 128);
+			if (!version || !/^[A-Za-z0-9][A-Za-z0-9.+:~_-]{0,127}$/.test(version) || !parsed.stdout.includes(version)) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: 本机命令未取得软件包 ${String(params.subject)} 的可靠版本`,
+					matchedComponents: [],
+				};
+			}
+			const subject = String(params.subject).toLowerCase();
+			const frameworkPackageQuery = hasFrameworkName({ service: subject }, affectedProducts);
+			if (frameworkPackageQuery && !isExplicitDeploymentPresenceRule(options.requirement)) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: ${tool} 取得 ${subject}@${version} 的系统包版本，但未证明同名框架在进程内实际加载；${executionEvidence}`,
+					matchedComponents: [{ ecosystem: "os_pkg", name: subject, version }],
+				};
+			}
+			const relevant = affectedProducts.filter((product) =>
+				[product.name, ...(product.keywords ?? [])].some((name) => {
+					const normalized = name.toLowerCase();
+					return normalized.length >= 3 && (subject.includes(normalized) || normalized.includes(subject));
+				}),
+			);
+			if (relevant.length === 0 || relevant.some((product) => !product.versionConstraint)) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: 已由 ${tool} 取得 ${String(params.subject)}@${version}，但通知缺少可对应的版本判定条件；${executionEvidence}`,
+					matchedComponents: [],
+				};
+			}
+			const checks = relevant.map((product) => satisfiesVersion("os_pkg", version, product.versionConstraint ?? ""));
+			if (checks.some((check) => check === null)) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: ${String(params.subject)}@${version} 的版本区间无法可靠比较；${executionEvidence}`,
+					matchedComponents: [],
+				};
+			}
+			const affected = checks.some((check) => check === true);
+			if (frameworkPackageQuery && !affected) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: ${tool} 取得 ${subject}@${version} 的系统包版本，但不能排除其他受影响框架构件；${executionEvidence}`,
+					matchedComponents: [{ ecosystem: "os_pkg", name: subject, version }],
+				};
+			}
+			return {
+				verdict: affected ? "hit" : "clear",
+				summary: `${affected ? "不符合" : "符合"}文档规定：本机 ${tool} 取得 ${String(params.subject)}@${version}，已与通知版本范围比较；${executionEvidence}`,
+				matchedComponents: affected ? [{ ecosystem: "os_pkg", name: String(params.subject), version }] : [],
+			};
+		}
+		return { verdict: "na", summary: "UNASSESSED_COLLECTED: 未知本机命令模板", matchedComponents: [] };
+	}
 
 	if (probeKey === "software_inventory_search") {
 		let rawParsed: unknown;
@@ -584,173 +1292,7 @@ export function evaluateAgentProbeCompliance(options: {
 		if (!isPlainRecord(rawParsed)) {
 			return { verdict: "na", summary: `UNASSESSED_COLLECTED:${trimmed.slice(0, 4000)}`, matchedComponents: [] };
 		}
-		const rawMatches = Array.isArray(rawParsed.matches) ? rawParsed.matches.slice(0, MAX_EVAL_MATCHES) : [];
-		const matches = rawMatches.filter(isPlainRecord).map((m) => ({
-			Ecosystem: cleanAgentString(m.Ecosystem, 64),
-			Name: cleanAgentString(m.Name, 256),
-			Version: cleanAgentString(m.Version, 128),
-			InstallPath: cleanAgentString(m.InstallPath, 512),
-		}));
-		const keywords = Array.isArray(rawParsed.keywords)
-			? rawParsed.keywords
-					.slice(0, 32)
-					.map((kw) => cleanAgentString(kw, 128))
-					.filter(Boolean)
-			: [];
-		const windowsKbsChecked = rawParsed.windowsKbsChecked === true;
-
-		// Windows KB hotfix compliance check
-		const queriedKbs = keywords.filter((kw) => /^kb\d{6,8}$/i.test(kw)).map((kw) => kw.toUpperCase());
-		if (queriedKbs.length > 0) {
-			const installedKbs = new Set(
-				matches.filter((m) => m.Ecosystem === "windows_kb" && m.Name).map((m) => m.Name.toUpperCase()),
-			);
-			const missing = queriedKbs.filter((kb) => !installedKbs.has(kb));
-			if (windowsKbsChecked) {
-				if (missing.length > 0) {
-					return {
-						verdict: "hit",
-						summary: `不符合文档规定：目标 Windows 主机缺少安全补丁 ${missing.join("、")}（已核验系统补丁库）`,
-						matchedComponents: missing.map((kb) => ({ ecosystem: "windows_kb", name: kb, version: "missing" })),
-					};
-				}
-				return {
-					verdict: "clear",
-					summary: `符合文档规定：目标主机已安装要求的安全补丁 ${queriedKbs.join("、")}`,
-					matchedComponents: [],
-				};
-			}
-		}
-
-		if (matches.length === 0) {
-			return {
-				verdict: "clear",
-				summary: `符合文档规定：实时全维度检索关键词 [${keywords.join(", ")}] 未发现受影响的软件/中间件/框架`,
-				matchedComponents: [],
-			};
-		}
-
-		// Check discovered versions against notice affectedProducts version constraints
-		const vulnerableHits: Array<{
-			ecosystem: string;
-			name: string;
-			version: string;
-			installPath?: string;
-			rule: string;
-		}> = [];
-		const safeObserved: string[] = [];
-		const unversionedHits: Array<{ ecosystem: string; name: string; version: string; installPath?: string }> = [];
-
-		for (const item of matches) {
-			const compName = item.Name ?? "";
-			const compVer = item.Version ?? "";
-			const compEco = item.Ecosystem ?? "other";
-			const compPath = item.InstallPath ?? "";
-			if (!compName) continue;
-
-			if (affectedProducts.length === 0) {
-				unversionedHits.push({
-					ecosystem: compEco,
-					name: compName,
-					version: compVer || "unknown",
-					...(compPath ? { installPath: compPath } : {}),
-				});
-				continue;
-			}
-
-			let matchedAnyProduct = false;
-			let isVulnerable = false;
-			for (const product of affectedProducts) {
-				const confidence = componentMatchConfidence(
-					{ name: compName, version: compVer, purl: "", cpe: "", ecosystem: compEco },
-					product,
-				);
-				if (confidence !== null) {
-					matchedAnyProduct = true;
-					isVulnerable = true;
-					vulnerableHits.push({
-						ecosystem: compEco,
-						name: compName,
-						version: compVer,
-						...(compPath ? { installPath: compPath } : {}),
-						rule: product.versionConstraint ? `${product.name} ${product.versionConstraint}` : product.name,
-					});
-					break;
-				}
-				// Check if name matches product but version is SAFE (outside constraint)
-				const { versionConstraint: _vc, ...nameOnlyProduct } = product;
-				const nameOnlyConfidence = componentMatchConfidence(
-					{ name: compName, version: compVer, purl: "", cpe: "", ecosystem: compEco },
-					nameOnlyProduct,
-				);
-				if (nameOnlyConfidence !== null && product.versionConstraint) {
-					matchedAnyProduct = true;
-					const sat = compVer ? satisfiesVersion(compEco, compVer, product.versionConstraint) : null;
-					if (sat === false) {
-						safeObserved.push(`${compName}@${compVer}${compPath ? ` (${compPath})` : ""}`);
-					} else if (sat === null) {
-						unversionedHits.push({
-							ecosystem: compEco,
-							name: compName,
-							version: compVer || "unknown",
-							...(compPath ? { installPath: compPath } : {}),
-						});
-					}
-				}
-			}
-			if (
-				!matchedAnyProduct &&
-				!isVulnerable &&
-				(compVer === "running" || compVer === "present" || compVer === "shaded-detected")
-			) {
-				unversionedHits.push({
-					ecosystem: compEco,
-					name: compName,
-					version: compVer,
-					...(compPath ? { installPath: compPath } : {}),
-				});
-			}
-		}
-
-		if (vulnerableHits.length > 0) {
-			const detail = vulnerableHits
-				.slice(0, 8)
-				.map((h) => `${h.name}@${h.version}${h.installPath ? ` [${h.installPath}]` : ""} (触发规则: ${h.rule})`)
-				.join("；");
-			return {
-				verdict: "hit",
-				summary: `不符合文档规定：实时核查发现 ${vulnerableHits.length} 项受影响版本 — ${detail}`,
-				matchedComponents: vulnerableHits.map(({ ecosystem, name, version, installPath }) => ({
-					ecosystem,
-					name,
-					version,
-					...(installPath ? { installPath } : {}),
-				})),
-			};
-		}
-		if (safeObserved.length > 0 && unversionedHits.length === 0) {
-			return {
-				verdict: "clear",
-				summary: `符合文档规定：检测到已安装安全版本 ${safeObserved.slice(0, 6).join("、")}，不在通报受影响版本范围内`,
-				matchedComponents: [],
-			};
-		}
-		if (unversionedHits.length > 0) {
-			const detail = unversionedHits
-				.slice(0, 6)
-				.map((h) => `${h.name}@${h.version}${h.installPath ? ` [${h.installPath}]` : ""}`)
-				.join("；");
-			return {
-				verdict: "hit",
-				summary: `检测到目标软件/运行实例（需结合版本号确认是否受影响）：${detail}`,
-				matchedComponents: unversionedHits,
-			};
-		}
-		return {
-			verdict: "clear",
-			summary: `符合文档规定：实时检索到的相关组件均未命中受影响版本条件`,
-			matchedComponents: [],
-		};
+		return evaluateInventorySearchJson(rawParsed, affectedProducts, params, options.requirement);
 	}
 
 	if (probeKey === "config_audit") {
@@ -765,6 +1307,7 @@ export function evaluateAgentProbeCompliance(options: {
 		}
 		const target = cleanAgentString(rawParsed.target, 128) || String(params.target ?? "");
 		const status = typeof rawParsed.status === "string" ? rawParsed.status : "";
+		const complete = rawParsed.complete === true;
 		const filesChecked =
 			typeof rawParsed.filesChecked === "number" &&
 			Number.isSafeInteger(rawParsed.filesChecked) &&
@@ -792,6 +1335,20 @@ export function evaluateAgentProbeCompliance(options: {
 			.slice(0, 5)
 			.join(" | ");
 		if (status === "non_compliant") {
+			// A partial search cannot prove a required value is absent; a found
+			// forbidden value is positive evidence even if other files were skipped.
+			if (
+				filesChecked === 0 ||
+				(params.expect === "must_not_match" && totalMatches === 0) ||
+				(params.expect === "must_match" && totalMatches > 0) ||
+				(!complete && (params.expect !== "must_not_match" || totalMatches === 0))
+			) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: 配置核查未完整完成 [${target}]`,
+					matchedComponents: [],
+				};
+			}
 			return {
 				verdict: "hit",
 				summary: `不符合文档配置规定：目标 [${target}] 配置核查不合规（已检查 ${filesChecked} 个文件，命中 ${totalMatches} 处）${snippets ? `；关键配置：${snippets}` : ""}`,
@@ -799,6 +1356,13 @@ export function evaluateAgentProbeCompliance(options: {
 			};
 		}
 		if (status === "compliant") {
+			if (!complete || filesChecked === 0) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: 配置核查未完整完成 [${target}]`,
+					matchedComponents: [],
+				};
+			}
 			return {
 				verdict: "clear",
 				summary: `符合文档配置规定：目标 [${target}] 配置已满足基线要求（已检查 ${filesChecked} 个文件）${snippets ? `；依据：${snippets}` : ""}`,
@@ -862,9 +1426,13 @@ export function evaluateAgentProbeCompliance(options: {
 				matchedComponents: [],
 			};
 		}
+		const rootsScanned = Array.isArray(rawParsed.rootsScanned) ? rawParsed.rootsScanned.length : 0;
+		const complete = rawParsed.truncated === false && rootsScanned > 0;
 		return {
-			verdict: "clear",
-			summary: `符合文档规定：在 [${root}] 下未发现匹配特征文件 [${filename}]`,
+			verdict: complete ? "clear" : "na",
+			summary: complete
+				? `符合文档规定：在 [${root}] 下未发现匹配特征文件 [${filename}]`
+				: `UNASSESSED_COLLECTED: 文件扫描未完成、被截断或未遍历任何根目录 [${root}/${filename}]，不能判合规`,
 			matchedComponents: [],
 		};
 	}
@@ -901,9 +1469,39 @@ export function evaluateAgentProbeCompliance(options: {
 		};
 	}
 
+	if (probeKey === "service_version" && typeof params.service === "string") {
+		if (trimmed.startsWith("{")) {
+			try {
+				const rawParsed = JSON.parse(trimmed) as unknown;
+				if (isPlainRecord(rawParsed) && rawParsed.probe === "software_inventory_search") {
+					return evaluateInventorySearchJson(rawParsed, affectedProducts, params, options.requirement);
+				}
+			} catch {
+				// Fall through to text version parsing below
+			}
+		}
+		if (
+			hasFrameworkName(params, affectedProducts) ||
+			isRuntimeFrameworkRequest(params, affectedProducts, options.requirement)
+		) {
+			return {
+				verdict: "na",
+				summary: `UNASSESSED_COLLECTED: ${params.service} 未返回可关联运行进程的结构化框架证据，不能用包管理器输出证明进程内版本`,
+				matchedComponents: [],
+			};
+		}
+	}
+
 	if (probeKey === "service_version" && typeof params.service === "string" && affectedProducts.length > 0) {
 		const service = params.service;
 		if (/not installed|not found|not applicable/i.test(trimmed)) {
+			if (isRuntimeFrameworkRequest(params, affectedProducts, options.requirement)) {
+				return {
+					verdict: "na",
+					summary: `UNASSESSED_COLLECTED: ${service} 未从软件包命令检出，不等于运行中的框架实例不存在`,
+					matchedComponents: [],
+				};
+			}
 			return {
 				verdict: "clear",
 				summary: `符合文档规定：目标主机未安装服务 ${service}`,

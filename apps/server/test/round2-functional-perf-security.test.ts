@@ -982,6 +982,13 @@ describe("Round 2: Functional, Performance, Deep White-Box & Black-Box Security 
 			// Unassigned compA2 (log4j-core) & system-wide techStack MUST NOT be matched or sent in semantic matcher systems!
 			expect(JSON.stringify(ownMatch.body)).not.toContain("log4j-core");
 			expect(JSON.stringify(ownMatch.body)).not.toContain(compA2);
+			const scopedCheckpoints = await req(f.origin, "GET", "/api/llm/checkpoints", { cookie: compCookie });
+			expect(scopedCheckpoints.status).toBe(200);
+			expect(JSON.stringify(scopedCheckpoints.body)).not.toContain("log4j-core");
+			expect(JSON.stringify(scopedCheckpoints.body)).not.toContain(compA2);
+			const adminCheckpoints = await req(f.origin, "GET", "/api/llm/checkpoints", { cookie: f.adminCookie });
+			expect(adminCheckpoints.status).toBe(200);
+			expect(JSON.stringify(adminCheckpoints.body)).toContain("log4j-core");
 			expect(matcherPrompts.length).toBeGreaterThan(0);
 			for (const promptJson of matcherPrompts) {
 				const parsed = JSON.parse(promptJson) as { systems: Array<{ techStack: string[]; topSbom: unknown[] }> };

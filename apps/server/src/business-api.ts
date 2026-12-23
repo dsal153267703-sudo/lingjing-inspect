@@ -1,5 +1,5 @@
 /** Independent inspection HTTP API: one SQLite database, no legacy project or executor routes. */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -8,8 +8,10 @@ import { DispatchService } from "./agents/dispatch-service.js";
 import { computeRemediationProgress } from "./agents/export-shared.js";
 import { collectInventoryAssetIssues, exportInventoryAssetDetails } from "./agents/inventory-exporter.js";
 import {
+	type CreateNoticeOutcome,
 	createNotice,
 	parseNoticeAffectedProducts,
+	resumeNoticeExtraction,
 	storedNoticeSchema,
 	syncRulesFromAllNotices,
 } from "./agents/notice-extractor.js";
@@ -28,8 +30,8 @@ import {
 	componentMatchConfidence,
 	createLlmSemanticMatcher,
 	importSbomDocument,
-	ingestAgentSbom,
 	matchCampaign,
+	type SemanticMatcher,
 } from "./agents/sbom-matcher.js";
 import {
 	buildSbomImportTemplate,
@@ -45,13 +47,21 @@ import {
 	grantSystemAccessToUser,
 	hasAnyPermission,
 	pruneDeletedComponentFromUsers,
+	readStoredAuth,
 	readUserDirectory,
 	toUserView,
 	type UserPermission,
 	updateSystemAssignments,
 } from "./auth.js";
-import type { AgentGateway } from "./endpoint/agent-gateway.js";
-import { probeKeySchema, safeIdSchema, sbomScopesSchema } from "./endpoint/agent-protocol.js";
+import { type AgentGateway, type AgentRequestResult, DEFAULT_SBOM_REQUEST_MS } from "./endpoint/agent-gateway.js";
+import {
+	type AgentJob,
+	type AgentJobStore,
+	createAgentJobStore,
+	MAX_QUARANTINE_RESULT_BYTES,
+	toAgentJobView,
+} from "./endpoint/agent-job-store.js";
+import { ALL_SBOM_SCOPES, probeKeySchema, safeIdSchema, sbomScopesSchema } from "./endpoint/agent-protocol.js";
 import { deriveAgentOfflineReason, redactAuditDetailJson } from "./endpoint/audit-service.js";
 import { sendImNotification } from "./im/notify-app.js";
 import type { ImRecipient } from "./im/notify-webhook.js";
@@ -64,7 +74,15 @@ import {
 } from "./inspection-store.js";
 import { type BusinessSystem, createInventoryStore, type SbomComponent } from "./inventory-store.js";
 import { collectAllPages } from "./lib/pagination.js";
-import { LlmClient, type StructuredLlm, testModelConnection } from "./llm/llm-client.js";
+import {
+	createLlmCheckpointStore,
+	LlmCheckpointBusyError,
+	LlmCheckpointLeaseLostError,
+	type LlmTaskCheckpoint,
+	parseCheckpointPayload,
+	toCheckpointView,
+} from "./llm/checkpoint-store.js";
+import { isLlmTransientDisconnectError, LlmClient, type StructuredLlm, testModelConnection } from "./llm/llm-client.js";
 import {
 	loadModelLibrary,
 	type ModelEntry,
@@ -135,8 +153,10 @@ const campaignSchema = z.strictObject({
 	deadlineAt: z.number().int().positive(),
 	checklistItems: z.array(checklistSchema).min(1).max(200).optional(),
 	autoInspect: z.boolean().optional(),
+	approveFileContentProbe: z.boolean().optional(),
 });
 const scopes = sbomScopesSchema;
+const agentRequestId = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i);
 const tokenPath = /^\/api\/fill\/([A-Za-z0-9_-]{43})(?:\/(evidence|dispute))?(?:\/([0-9a-f-]{36}))?$/;
 
 export class BusinessHttpError extends Error {
@@ -245,6 +265,8 @@ export interface BusinessApiOptions {
 	fillBaseUrl: () => string;
 	gateway: AgentGateway;
 	agentStore: ReturnType<typeof createAgentStore>;
+	jobStore?: AgentJobStore;
+	semanticMatcher?: SemanticMatcher;
 	llm?: StructuredLlm;
 	onAssignmentsChanged?: (userIds: readonly string[]) => void;
 }
@@ -253,6 +275,8 @@ export function createBusinessApi(options: BusinessApiOptions) {
 	const inventory = createInventoryStore(options.db);
 	const inspection = createInspectionStore(options.db);
 	const reports = createReportStore(options.db);
+	const llmCheckpoints = createLlmCheckpointStore(options.db);
+	const jobStore = options.jobStore ?? createAgentJobStore(options.db);
 	const llm = options.llm ?? new LlmClient(options.dataDir);
 	const dispatch = new DispatchService({
 		db: options.db,
@@ -261,8 +285,12 @@ export function createBusinessApi(options: BusinessApiOptions) {
 		inspection,
 		fillBaseUrl: options.fillBaseUrl,
 		agent: options.gateway,
+		jobStore,
+		...(options.semanticMatcher ? { semanticMatcher: options.semanticMatcher } : {}),
 	});
 	const remediation = new RemediationService(inspection, inventory, {
+		db: options.db,
+		jobStore,
 		gateway: options.gateway,
 		notify: async ({ task, kind, recipients, assertCanContinue }) => {
 			let queued = false;
@@ -650,6 +678,29 @@ export function createBusinessApi(options: BusinessApiOptions) {
 			(asset) => asset.agentId === agentId,
 		);
 	}
+	function canReadAgentJob(principal: AuthPrincipal, job: AgentJob): boolean {
+		if (principal.role === "admin") return true;
+		if (!job.requested_by || job.requested_by !== principal.username || !canAccessAgent(principal, job.agent_id))
+			return false;
+		if (job.manual_request === 1) return hasAnyPermission(principal, ["agents:manage"]);
+		if (!job.system_id || !canManageSystem(principal, job.system_id)) return false;
+		if (!agentStillBoundToSystem(job.agent_id, job.system_id)) return false;
+		if (job.campaign_id) {
+			const campaign = inspection.campaigns.get(job.campaign_id);
+			if (!campaign || !canAccessCampaign(principal, campaign)) return false;
+			if (job.remediation_task_id) {
+				const task = inspection.remediationTasks.get(job.remediation_task_id);
+				return Boolean(
+					task &&
+						task.campaign_id === job.campaign_id &&
+						task.system_id === job.system_id &&
+						hasAnyPermission(principal, REMEDIATION_VIEW_PERMS),
+				);
+			}
+			return hasAnyPermission(principal, ["campaigns:manage"]);
+		}
+		return job.job_type === "sbom_collect" && hasAnyPermission(principal, INVENTORY_VIEW_PERMS);
+	}
 	function canManageAgentToken(principal: AuthPrincipal, tokenId: string): boolean {
 		if (principal.role === "admin") return true;
 		const token = options.agentStore.getToken(tokenId);
@@ -843,6 +894,180 @@ export function createBusinessApi(options: BusinessApiOptions) {
 			if (canAccessCampaign(principal, campaign, resolved)) ids.add(campaign.id);
 		}
 		return ids;
+	}
+	function canAccessLlmCheckpoint(
+		principal: AuthPrincipal,
+		checkpoint: LlmTaskCheckpoint,
+		ctx?: AccessContext,
+	): boolean {
+		if (principal.role === "admin") return true;
+		// Non-admin users can only inspect/resume checkpoints they initiated within their currently valid scope.
+		if (checkpoint.created_by !== principal.username) return false;
+		if (checkpoint.task_kind === "notice_extract") {
+			if (!hasAnyPermission(principal, ["campaigns:manage", "triage:manage"])) return false;
+			const notice = inspection.notices.get(checkpoint.target_id);
+			return Boolean(notice && canAccessNotice(principal, notice, ctx));
+		}
+		const campaign = inspection.campaigns.get(checkpoint.target_id);
+		if (!campaign || !canAccessCampaign(principal, campaign, ctx)) return false;
+		if (checkpoint.task_kind === "campaign_match") return hasAnyPermission(principal, ["campaigns:manage"]);
+		if (checkpoint.task_kind === "campaign_triage") return hasAnyPermission(principal, ["triage:manage"]);
+		if (checkpoint.task_kind === "campaign_report")
+			return hasAnyPermission(principal, ["reports:write", "reports:read"]);
+		return false;
+	}
+	function checkpointViewForPrincipal(principal: AuthPrincipal, checkpoint: LlmTaskCheckpoint) {
+		const view = toCheckpointView(checkpoint);
+		if (principal.role === "admin") return view;
+		// Checkpoint payloads and raw model errors are operational internals, not
+		// scope-filtered campaign data. They can contain names of components that
+		// the creator of a campaign is no longer permitted to inspect.
+		return {
+			...view,
+			payload: {},
+			lastError: view.lastError ? "内网模型任务已暂停或失败，详细错误仅管理员可见" : null,
+		};
+	}
+	function finalizedResumeCheckpoint(original: LlmTaskCheckpoint, updated?: LlmTaskCheckpoint): LlmTaskCheckpoint {
+		if (updated && updated.id !== original.id) {
+			llmCheckpoints.markSuperseded(original.id, updated.id);
+			return updated;
+		}
+		return updated ?? llmCheckpoints.get(original.id) ?? original;
+	}
+	function listVisibleLlmCheckpoints(
+		principal: AuthPrincipal,
+		status?: "paused_llm_offline" | "running" | "completed" | "failed",
+		ctx?: AccessContext,
+	) {
+		const resolved = ctx ?? buildAccessContext(principal);
+		return llmCheckpoints
+			.list({ ...(status ? { status } : {}), limit: 100 })
+			.filter((ckpt) => canAccessLlmCheckpoint(principal, ckpt, resolved))
+			.map((ckpt) => checkpointViewForPrincipal(principal, ckpt));
+	}
+	function authorizeJobReplay(job: AgentJob): boolean {
+		if (job.manual_request === 1) {
+			if (
+				!job.requested_by ||
+				job.campaign_id ||
+				job.system_id ||
+				job.dispatch_id ||
+				job.checklist_item_id ||
+				job.remediation_task_id ||
+				!options.agentStore.getAgent(job.agent_id)
+			)
+				return false;
+			if (readStoredAuth(options.dataDir)?.username === job.requested_by) return true;
+			const current = readUserDirectory(options.dataDir).users.find((user) => user.username === job.requested_by);
+			if (!current || !current.enabled) return false;
+			const view = toUserView(current);
+			const manualPrincipal: AuthPrincipal = {
+				id: view.id,
+				username: view.username,
+				displayName: view.displayName,
+				role: view.role,
+				isPrimaryAdmin: false,
+				permissions: view.permissions,
+				assignedSystemIds: view.assignedSystemIds,
+				assignedComponentIds: view.assignedComponentIds,
+				componentScopedSystemIds: view.componentScopedSystemIds,
+			};
+			return (
+				view.role === "admin" ||
+				(hasAnyPermission(manualPrincipal, ["agents:manage"]) && canManageAgent(manualPrincipal, job.agent_id))
+			);
+		}
+		if (!job.campaign_id && !job.system_id && !job.dispatch_id && !job.checklist_item_id && !job.remediation_task_id)
+			return false;
+		// Verify agent is still bound to the target business system before re-dispatching or committing replay.
+		if (job.system_id && !agentStillBoundToSystem(job.agent_id, job.system_id)) {
+			return false;
+		}
+		if (job.remediation_task_id && !job.requested_by) return false;
+		if (!job.requested_by) return true;
+		const admins = getAdminUsernames(options.dataDir);
+		if (admins.has(job.requested_by)) return true;
+		const dir = readUserDirectory(options.dataDir);
+		const user = dir.users.find((u) => u.username === job.requested_by);
+		if (!user || !user.enabled) return false;
+		const view = toUserView(user);
+		const syntheticPrincipal: AuthPrincipal = {
+			id: view.id,
+			username: view.username,
+			displayName: view.displayName,
+			role: view.role,
+			isPrimaryAdmin: false,
+			permissions: view.permissions,
+			assignedSystemIds: view.assignedSystemIds,
+			assignedComponentIds: view.assignedComponentIds,
+			componentScopedSystemIds: view.componentScopedSystemIds,
+		};
+		if (job.remediation_task_id) {
+			const task = inspection.remediationTasks.get(job.remediation_task_id);
+			const original = task ? inspection.results.get(task.result_id) : undefined;
+			if (
+				!task ||
+				task.status !== "pending_verify" ||
+				!original ||
+				task.campaign_id !== job.campaign_id ||
+				task.system_id !== job.system_id ||
+				original.checklist_item_id !== job.checklist_item_id ||
+				!hasAnyPermission(syntheticPrincipal, ["remediation:submit", "remediation:retest", "remediation:manage"])
+			)
+				return false;
+		} else {
+			const requiredPerm: UserPermission = job.campaign_id ? "campaigns:manage" : "inventory:write";
+			if (!hasAnyPermission(syntheticPrincipal, [requiredPerm])) return false;
+		}
+		if (!canManageAgent(syntheticPrincipal, job.agent_id)) return false;
+		if (job.system_id && !canManageSystem(syntheticPrincipal, job.system_id)) return false;
+		if (job.campaign_id) {
+			const campaign = inspection.campaigns.get(job.campaign_id);
+			if (!campaign || !canAccessCampaign(syntheticPrincipal, campaign)) return false;
+		}
+		return true;
+	}
+	async function applyDurableJobResult(job: AgentJob, result: AgentRequestResult & { sha256: string }): Promise<void> {
+		if (job.manual_request === 1) {
+			jobStore.captureManualOutput({ job, result });
+			return;
+		}
+		if (job.remediation_task_id) {
+			remediation.applyDurableRetestResult(job, result);
+			return;
+		}
+		let inventoryCommitted = false;
+		try {
+			await dispatch.applyDurableJobResult(job, result, {
+				assertAuthorized: () => {
+					if (!authorizeJobReplay(job)) throw new Error("Agent job authorization changed before business commit");
+				},
+				onInventoryCommitted: () => {
+					inventoryCommitted = true;
+				},
+			});
+		} catch (error) {
+			if (inventoryCommitted && !options.agentStore.getAudit(`agent-job-partial:${job.id}`)) {
+				options.agentStore.appendAudit({
+					id: `agent-job-partial:${job.id}`,
+					agentId: job.agent_id,
+					hostname: options.agentStore.getAgent(job.agent_id)?.hostname ?? job.agent_id,
+					eventType: "agent_job_partial_business_commit",
+					severity: "high",
+					detailJson: JSON.stringify({
+						reqId: job.id,
+						resultSha256: result.sha256,
+						systemId: job.system_id,
+						campaignId: job.campaign_id,
+						authorizationCurrent: authorizeJobReplay(job),
+						operatorAction: "Inventory changed before Agent job completed; reconcile before retry or approval",
+					}),
+					occurredAt: Date.now(),
+				});
+			}
+			throw error;
+		}
 	}
 	function scopedProgress(
 		principal: AuthPrincipal,
@@ -1129,6 +1354,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 			const canSeeAgentExitStatus =
 				principal.role === "admin" ||
 				hasAnyPermission(principal, ["agents:read", "agents:manage", "exit_audit:read", "exit_audit:approve"]);
+			const pendingJobsMap = jobStore.pendingCountsByAgent();
 			const agents = canSeeAgents
 				? collectAll((offset) => options.agentStore.listAgents({ limit: 200, offset }))
 						.filter((a) => !allowedAgents || allowedAgents.has(a.id))
@@ -1159,6 +1385,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 								stale: a.stale,
 								protectionState: a.protectionState,
 								lastHeartbeatAt: a.lastHeartbeatAt,
+								pendingJobsCount: pendingJobsMap.get(a.id) ?? 0,
 								...exitStatus,
 							};
 						})
@@ -1248,6 +1475,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				affectedSystems: affected.size,
 				affectedSystemDetails,
 				remediationTasks,
+				llmCheckpoints: listVisibleLlmCheckpoints(principal, "paused_llm_offline", ctx),
 			});
 			return true;
 		}
@@ -1638,40 +1866,80 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				requirePerm(principal, "inventory:write");
 				requireFullSystemAccess(principal, systemId);
 				found(inventory.getSystem(systemId), "System");
-				const input = z.strictObject({ agentId: key, scopes: scopes.optional() }).parse(await jsonBody(request));
-				requireFullSystemAccess(principal, systemId);
+				const input = z
+					.strictObject({ agentId: key, scopes: scopes.optional(), requestId: agentRequestId.optional() })
+					.parse(await jsonBody(request));
+				const current = requireUnchangedAuthorization();
+				requirePerm(current, "inventory:write");
+				requireFullSystemAccess(current, systemId);
 				const systemAssets = collectAll((offset) => inventory.listAssets(systemId, { limit: 200, offset }));
 				if (
+					!options.agentStore.getAgent(input.agentId) ||
 					!systemAssets.some((asset) => asset.agentId === input.agentId) ||
-					!canAccessAgent(principal, input.agentId)
+					!canAccessAgent(current, input.agentId)
 				) {
 					throw new BusinessHttpError(
-						principal.role === "admin" ? 400 : 403,
+						current.role === "admin" ? 400 : 403,
 						"该检查端未绑定至当前业务系统或未分配给当前账号",
 					);
 				}
-				try {
-					const components = await ingestAgentSbom({
-						inventory,
-						systemId,
-						agentId: input.agentId,
-						gateway: options.gateway,
-						authorize: () => {
-							const current = requireUnchangedAuthorization();
-							requirePerm(current, "inventory:write");
-							requireFullSystemAccess(current, systemId);
-							if (!canManageAgent(current, input.agentId) || !agentStillBoundToSystem(input.agentId, systemId)) {
-								throw new BusinessHttpError(403, "当前账号无权采集目标系统检查端");
-							}
-						},
-						...(input.scopes ? { scopes: input.scopes } : {}),
+				const requestedScopes = input.scopes ?? [...ALL_SBOM_SCOPES];
+				const reqId = input.requestId ?? randomUUID();
+				const payloadSha256 = createHash("sha256")
+					.update(JSON.stringify({ scopes: requestedScopes, timeoutMs: DEFAULT_SBOM_REQUEST_MS }), "utf8")
+					.digest("hex");
+				const existing = jobStore.get(reqId);
+				if (jobStore.getTombstone(reqId)) throw new BusinessHttpError(409, "Agent requestId was retired");
+				if (existing) {
+					if (
+						existing.agent_id !== input.agentId ||
+						existing.system_id !== systemId ||
+						existing.job_type !== "sbom_collect" ||
+						existing.manual_request !== 0 ||
+						existing.requested_by !== current.username ||
+						existing.payload_sha256 !== payloadSha256
+					)
+						throw new BusinessHttpError(409, "Agent requestId conflicts with an existing task");
+					send(response, 202, {
+						reqId,
+						status: existing.status,
+						queued: existing.status === "queued" || existing.status === "dispatched",
+						jobUrl: `/api/agent-jobs/${reqId}`,
 					});
-					send(response, 201, { components });
-				} catch (error) {
-					if (error instanceof BusinessHttpError || error instanceof z.ZodError) throw error;
-					const msg = error instanceof Error ? error.message : "终端组件采集失败";
-					throw new BusinessHttpError(/offline/i.test(msg) ? 409 : 400, msg);
+					return true;
 				}
+				const pending = options.gateway.collectSbom(input.agentId, requestedScopes, DEFAULT_SBOM_REQUEST_MS, {
+					durable: true,
+					reqId,
+					systemId,
+					requestedBy: current.username,
+				});
+				void pending.catch((error: unknown) => {
+					try {
+						options.agentStore.appendAudit({
+							agentId: input.agentId,
+							hostname: options.agentStore.getAgent(input.agentId)?.hostname ?? input.agentId,
+							eventType: "agent_inventory_sbom_async_error",
+							severity: "high",
+							detailJson: JSON.stringify({
+								reqId,
+								errorName: error instanceof Error ? error.name.slice(0, 80) : "unknown",
+								operatorAction: "Review durable Agent job status",
+							}),
+							occurredAt: Date.now(),
+						});
+					} catch {
+						console.error("Inventory Agent SBOM asynchronous error could not be audited", reqId);
+					}
+				});
+				const queued = jobStore.get(reqId);
+				if (!queued) throw new BusinessHttpError(500, "Durable Agent SBOM job was not persisted");
+				send(response, 202, {
+					reqId,
+					status: queued.status,
+					queued: queued.status === "queued" || queued.status === "dispatched",
+					jobUrl: `/api/agent-jobs/${reqId}`,
+				});
 				return true;
 			}
 		}
@@ -1875,7 +2143,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				requirePerm(principal, "campaigns:manage");
 				const filename = z.string().min(1).max(255).parse(request.headers["x-filename"]);
 				const source = await bytes(request, 16 * 1024 * 1024);
-				let created: Awaited<ReturnType<typeof createNotice>>;
+				let created: CreateNoticeOutcome;
 				try {
 					created = await createNotice(
 						options.db,
@@ -1885,6 +2153,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						{
 							createdBy: principal.username,
 							syncRules: hasAnyPermission(principal, ["rules:write"]),
+							savePendingOnLlmOutage: true,
 							authorizeBeforePersist: () => {
 								const current = requireUnchangedAuthorization();
 								requirePerm(current, "campaigns:manage");
@@ -1902,9 +2171,414 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						throw new BusinessHttpError(400, error.message);
 					throw error;
 				}
-				send(response, 201, { ...created, record: sanitizeNotice(created.record) });
+				send(response, created.pendingLlm ? 202 : 201, { ...created, record: sanitizeNotice(created.record) });
 				return true;
 			}
+		}
+		const noticeResume = /^\/api\/notices\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,159})\/resume$/.exec(pathname);
+		if (noticeResume && readMethod(request, "POST")) {
+			requirePerm(principal, "campaigns:manage");
+			const targetNotice = requireNoticeAccess(principal, noticeResume[1] ?? "");
+			try {
+				const resumed = await resumeNoticeExtraction(options.db, llm, targetNotice.id, {
+					syncRules: hasAnyPermission(principal, ["rules:write"]),
+					authorizeBeforePersist: () => {
+						const current = requireUnchangedAuthorization();
+						requirePerm(current, "campaigns:manage");
+						requireNoticeAccess(current, targetNotice.id);
+					},
+					enablePdftotext: process.env.SENTINEL_PDFTOTEXT === "1",
+					...(process.env.SENTINEL_PDFTOTEXT_PATH ? { pdftotextExecutable: process.env.SENTINEL_PDFTOTEXT_PATH } : {}),
+				});
+				send(response, 200, { ...resumed, record: sanitizeNotice(resumed.record) });
+			} catch (error) {
+				if (error instanceof BusinessHttpError) throw error;
+				if (error instanceof LlmCheckpointBusyError || error instanceof LlmCheckpointLeaseLostError)
+					throw new BusinessHttpError(409, "该通知断点正在续跑或租约已失效，请刷新状态后重试");
+				if (isLlmTransientDisconnectError(error)) {
+					throw new BusinessHttpError(503, "内网大模型仍处于断联状态，通知断点已继续保留，待模型恢复后可再次一键续跑");
+				}
+				throw new BusinessHttpError(400, error instanceof Error ? error.message : "通知续跑解析失败");
+			}
+			return true;
+		}
+		const inventoryJobPath = /^\/api\/agent-jobs\/([a-f0-9-]{36})$/i.exec(pathname);
+		if (inventoryJobPath && readMethod(request, "GET")) {
+			requirePerm(principal, ...INVENTORY_VIEW_PERMS);
+			const reqId = agentRequestId.parse(inventoryJobPath[1]);
+			const job = jobStore.get(reqId);
+			if (
+				!job ||
+				job.job_type !== "sbom_collect" ||
+				job.manual_request !== 0 ||
+				!job.system_id ||
+				job.campaign_id ||
+				job.dispatch_id
+			)
+				throw new BusinessHttpError(404, "Inventory Agent SBOM job not found");
+			if (!canReadAgentJob(principal, job))
+				throw new BusinessHttpError(403, "Current account cannot access this Agent and business system");
+			options.agentStore.appendAudit({
+				agentId: job.agent_id,
+				hostname: options.agentStore.getAgent(job.agent_id)?.hostname ?? job.agent_id,
+				eventType: "agent_inventory_sbom_job_viewed",
+				severity: "info",
+				detailJson: JSON.stringify({ reqId, username: principal.username, systemId: job.system_id }),
+				occurredAt: Date.now(),
+			});
+			send(response, 200, {
+				job: toAgentJobView(job),
+				businessCommitted: job.business_committed_at > 0,
+				...(job.status === "completed" && job.business_committed_at > 0
+					? { inventoryUrl: `/api/inventory/systems/${job.system_id}/sbom` }
+					: {}),
+			});
+			return true;
+		}
+		if (pathname === "/api/agent-jobs" && readMethod(request, "GET")) {
+			requirePerm(
+				principal,
+				"agents:read",
+				"agents:manage",
+				"campaigns:manage",
+				"dashboard:view",
+				...INVENTORY_VIEW_PERMS,
+				...REMEDIATION_VIEW_PERMS,
+			);
+			const agentFilter = url.searchParams.get("agentId");
+			const campaignFilter = url.searchParams.get("campaignId");
+			const rawStatus = url.searchParams.get("status");
+			const parsedAgent = agentFilter ? key.parse(agentFilter) : undefined;
+			const parsedCampaign = campaignFilter ? key.parse(campaignFilter) : undefined;
+			const parsedStatus = rawStatus
+				? z.enum(["queued", "dispatched", "completed", "failed", "cancelled_revoked"]).parse(rawStatus)
+				: undefined;
+			if (parsedAgent && !canAccessAgent(principal, parsedAgent)) {
+				throw new BusinessHttpError(403, "无权查看该终端的任务队列");
+			}
+			if (parsedCampaign) requireCampaignAccess(principal, parsedCampaign);
+			const allowedAgents = resolveAllowedAgentIds(principal);
+			const jobs = jobStore
+				.list({
+					...(principal.role === "admin" ? {} : { requestedBy: principal.username }),
+					...(parsedAgent ? { agentId: parsedAgent } : {}),
+					...(parsedCampaign ? { campaignId: parsedCampaign } : {}),
+					...(parsedStatus ? { status: parsedStatus } : {}),
+					limit: 100,
+				})
+				.filter((job) => (!allowedAgents || allowedAgents.has(job.agent_id)) && canReadAgentJob(principal, job))
+				.map(toAgentJobView);
+			send(response, 200, { jobs });
+			return true;
+		}
+		const manualJobPath =
+			/^\/api\/agents\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,159})\/jobs\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,159})(\/evidence)?$/.exec(
+				pathname,
+			);
+		if (manualJobPath && readMethod(request, "GET")) {
+			const agentId = manualJobPath[1] ?? "";
+			const reqId = manualJobPath[2] ?? "";
+			const job = jobStore.get(reqId);
+			const output = jobStore.getManualOutput(reqId);
+			if ((!job || job.manual_request !== 1) && !output) throw new BusinessHttpError(404, "Manual Agent job not found");
+			if ((job && job.agent_id !== agentId) || (output && output.agent_id !== agentId))
+				throw new BusinessHttpError(404, "Manual Agent job not found");
+			if (job && output && (job.agent_id !== output.agent_id || job.payload_sha256 !== output.payload_sha256))
+				throw new BusinessHttpError(500, "Manual Agent output identity mismatch");
+			const requester = output?.requested_by ?? job?.requested_by ?? "";
+			if (
+				principal.role !== "admin" &&
+				(principal.username !== requester ||
+					!hasAnyPermission(principal, ["agents:manage"]) ||
+					!canManageAgent(principal, agentId))
+			)
+				throw new BusinessHttpError(403, "Manual Agent job belongs to another user or Agent scope");
+			if (manualJobPath[3]) {
+				if (!output || output.outcome !== "success")
+					throw new BusinessHttpError(409, "Manual Agent output is not yet available");
+				const evidence = found(jobStore.getManualEvidence(reqId), "Manual Agent output");
+				if (!evidence.result_blob) throw new BusinessHttpError(500, "Manual Agent output evidence is missing");
+				if (
+					evidence.result_bytes > MAX_QUARANTINE_RESULT_BYTES ||
+					evidence.result_blob.length > MAX_QUARANTINE_RESULT_BYTES
+				)
+					throw new BusinessHttpError(500, "Manual Agent output exceeds the durable result limit");
+				const data = Buffer.from(evidence.result_blob);
+				if (
+					data.length !== evidence.result_bytes ||
+					createHash("sha256").update(data).digest("hex") !== evidence.result_sha256
+				)
+					throw new BusinessHttpError(500, "Manual Agent output digest or length mismatch");
+				options.agentStore.appendAudit({
+					agentId,
+					hostname: options.agentStore.getAgent(agentId)?.hostname ?? agentId,
+					eventType: "agent_manual_output_exported",
+					severity: "high",
+					detailJson: JSON.stringify({
+						reqId,
+						username: principal.username,
+						sha256: evidence.result_sha256,
+						bytes: evidence.result_bytes,
+					}),
+					occurredAt: Date.now(),
+				});
+				binary(response, data, "application/octet-stream", `agent-job-${reqId}.bin`);
+				return true;
+			}
+			options.agentStore.appendAudit({
+				agentId,
+				hostname: options.agentStore.getAgent(agentId)?.hostname ?? agentId,
+				eventType: "agent_manual_job_viewed",
+				severity: "info",
+				detailJson: JSON.stringify({ reqId, username: principal.username }),
+				occurredAt: Date.now(),
+			});
+			send(response, 200, {
+				job: job?.manual_request === 1 ? toAgentJobView(job) : null,
+				output: output ?? null,
+				evidenceDownloadAvailable: output?.outcome === "success",
+			});
+			return true;
+		}
+		if (pathname === "/api/agent-job-quarantine" && readMethod(request, "GET")) {
+			requireAdminRole(principal);
+			const agentId = url.searchParams.get("agentId");
+			const paging = page(url);
+			const rows = jobStore.listTombstones({
+				...(agentId ? { agentId: key.parse(agentId) } : {}),
+				limit: paging.limit,
+				offset: paging.offset,
+			});
+			send(response, 200, {
+				jobs: rows,
+				note: "隔离证据未写入原专项结果；须管理员核查原业务对象删除原因后人工处置",
+			});
+			return true;
+		}
+		const quarantineEvidence = /^\/api\/agent-job-quarantine\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,159})\/evidence$/.exec(
+			pathname,
+		);
+		if (quarantineEvidence && readMethod(request, "GET")) {
+			requireAdminRole(principal);
+			const id = quarantineEvidence[1] ?? "";
+			const row = found(jobStore.getTombstoneEvidence(id), "Agent quarantine evidence");
+			if (row.capture_state !== "quarantined_success" || !row.result_blob)
+				throw new BusinessHttpError(409, "该任务没有可下载的已隔离原始结果");
+			if (row.result_bytes > MAX_QUARANTINE_RESULT_BYTES || row.result_blob.length > MAX_QUARANTINE_RESULT_BYTES)
+				throw new BusinessHttpError(500, "Agent quarantine evidence exceeds the durable result limit");
+			const data = Buffer.from(row.result_blob);
+			if (data.length !== row.result_bytes || createHash("sha256").update(data).digest("hex") !== row.result_sha256)
+				throw new BusinessHttpError(500, "隔离证据摘要或长度校验失败；请保留数据库并人工排查");
+			options.agentStore.appendAudit({
+				agentId: row.agent_id,
+				hostname: options.agentStore.getAgent(row.agent_id)?.hostname ?? row.agent_id,
+				eventType: "agent_job_quarantine_evidence_exported",
+				severity: "high",
+				detailJson: JSON.stringify({
+					reqId: id,
+					admin: principal.username,
+					sha256: row.result_sha256,
+					bytes: data.length,
+				}),
+				occurredAt: Date.now(),
+			});
+			binary(response, data, "application/octet-stream", `agent-job-quarantine-${id}.bin`);
+			return true;
+		}
+		const quarantineDetail = idPath(pathname, "/api/agent-job-quarantine");
+		if (quarantineDetail && readMethod(request, "GET")) {
+			requireAdminRole(principal);
+			const row = found(jobStore.getTombstone(quarantineDetail), "Agent quarantine record");
+			options.agentStore.appendAudit({
+				agentId: row.agent_id,
+				hostname: options.agentStore.getAgent(row.agent_id)?.hostname ?? row.agent_id,
+				eventType: "agent_job_quarantine_detail_viewed",
+				severity: "info",
+				detailJson: JSON.stringify({ reqId: row.id, admin: principal.username, captureState: row.capture_state }),
+				occurredAt: Date.now(),
+			});
+			send(response, 200, { job: row, evidenceDownloadAvailable: row.capture_state === "quarantined_success" });
+			return true;
+		}
+		if (pathname === "/api/llm/checkpoints" && readMethod(request, "GET")) {
+			requirePerm(principal, "campaigns:manage", "triage:manage", "reports:write", "reports:read", "dashboard:view");
+			const rawStatus = url.searchParams.get("status");
+			const status = rawStatus
+				? z.enum(["running", "paused_llm_offline", "completed", "failed"]).parse(rawStatus)
+				: undefined;
+			send(response, 200, { checkpoints: listVisibleLlmCheckpoints(principal, status) });
+			return true;
+		}
+		const ckptResume = /^\/api\/llm\/checkpoints\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,159})\/resume$/.exec(pathname);
+		if (ckptResume && readMethod(request, "POST")) {
+			const ckpt = llmCheckpoints.get(ckptResume[1] ?? "");
+			if (!ckpt || !canAccessLlmCheckpoint(principal, ckpt)) {
+				throw new BusinessHttpError(principal.role === "admin" ? 404 : 403, "断点任务不存在或无权续跑");
+			}
+			if (ckpt.task_kind === "notice_extract") {
+				requirePerm(principal, "campaigns:manage");
+				requireNoticeAccess(principal, ckpt.target_id);
+				try {
+					const resumed = await resumeNoticeExtraction(options.db, llm, ckpt.target_id, {
+						syncRules: hasAnyPermission(principal, ["rules:write"]),
+						authorizeBeforePersist: () => {
+							const current = requireUnchangedAuthorization();
+							requirePerm(current, "campaigns:manage");
+							requireNoticeAccess(current, ckpt.target_id);
+						},
+						enablePdftotext: process.env.SENTINEL_PDFTOTEXT === "1",
+						...(process.env.SENTINEL_PDFTOTEXT_PATH
+							? { pdftotextExecutable: process.env.SENTINEL_PDFTOTEXT_PATH }
+							: {}),
+					});
+					const refreshed = llmCheckpoints.get(ckpt.id);
+					send(response, 200, {
+						resumed: true,
+						taskKind: ckpt.task_kind,
+						checkpoint: refreshed ? checkpointViewForPrincipal(principal, refreshed) : null,
+						result: { ...resumed, record: sanitizeNotice(resumed.record) },
+					});
+				} catch (error) {
+					if (error instanceof BusinessHttpError) throw error;
+					if (error instanceof LlmCheckpointBusyError || error instanceof LlmCheckpointLeaseLostError) {
+						throw new BusinessHttpError(409, "该大模型断点正在续跑或租约已失效，请刷新状态后重试");
+					}
+					if (isLlmTransientDisconnectError(error)) {
+						throw new BusinessHttpError(503, "内网大模型仍处于断联状态，通知断点已继续保留");
+					}
+					throw new BusinessHttpError(400, error instanceof Error ? error.message : "通知断点续跑失败");
+				}
+				return true;
+			}
+			if (ckpt.task_kind === "campaign_match") {
+				requirePerm(principal, "campaigns:manage");
+				const campaign = requireCampaignMutationAccess(principal, ckpt.target_id);
+				const notice = campaign.notice_id ? inspection.notices.get(campaign.notice_id) : undefined;
+				const extracted =
+					notice && notice.parse_status !== "pending_llm"
+						? storedNoticeSchema.parse(JSON.parse(notice.extracted_json) as unknown)
+						: null;
+				const matcher =
+					options.llm || loadModelLibrary(options.dataDir).roles.matcher ? createLlmSemanticMatcher(llm) : undefined;
+				if (!matcher) throw new BusinessHttpError(503, "尚未配置语义匹配模型，无法续跑");
+				const scope = resolveUserScope(principal);
+				let lastCheckpoint: LlmTaskCheckpoint | undefined;
+				const matches = await matchCampaign({
+					campaignId: campaign.id,
+					products: extracted?.affectedProducts.map(present) ?? [],
+					scopeDescription: extracted?.scopeDescription ?? campaign.scope_summary,
+					inventory,
+					inspection,
+					allowedSystemIds: scope.systemIds,
+					allowedComponentIds: scope.componentIds,
+					componentScopedSystemIds: scope.componentScopedSystemIds,
+					authorizeSystem: (systemId) => assertMatchingSystem(campaign.id, systemId),
+					semantic: matcher,
+					checkpointDb: options.db,
+					checkpointActor: ckpt.created_by || principal.username,
+					onCheckpoint: (updated) => {
+						lastCheckpoint = updated;
+					},
+				});
+				const safeMatches =
+					principal.role === "admin"
+						? matches
+						: matches
+								.map((m) => sanitizeMatchForPrincipal(principal, scope, m))
+								.filter((m): m is ImpactMatch => m !== null);
+				const refreshed = finalizedResumeCheckpoint(ckpt, lastCheckpoint);
+				send(response, refreshed?.status === "paused_llm_offline" ? 202 : 200, {
+					resumed: refreshed?.status === "completed",
+					taskKind: ckpt.task_kind,
+					checkpoint: refreshed ? checkpointViewForPrincipal(principal, refreshed) : null,
+					matches: safeMatches,
+				});
+				return true;
+			}
+			if (ckpt.task_kind === "campaign_triage") {
+				requirePerm(principal, "triage:manage");
+				const campaign = requireCampaignMutationAccess(principal, ckpt.target_id);
+				const reviewer = options.llm || loadModelLibrary(options.dataDir).roles.triage ? llm : undefined;
+				if (!reviewer) throw new BusinessHttpError(503, "尚未配置复核研判模型，无法续跑");
+				const scope = resolveUserScope(principal);
+				const fullSystemIds =
+					principal.role === "admin"
+						? null
+						: new Set([...(scope.systemIds ?? [])].filter((sid) => !scope.componentScopedSystemIds?.has(sid)));
+				let lastCheckpoint: LlmTaskCheckpoint | undefined;
+				const merged = await triageCampaign({
+					campaignId: campaign.id,
+					inspection,
+					inventory,
+					allowedSystemIds: fullSystemIds,
+					allowedComponentIds: scope.componentIds,
+					componentScopedSystemIds: scope.componentScopedSystemIds,
+					authorizeSystem: (systemId) => {
+						const current = requireUnchangedAuthorization();
+						requirePerm(current, "triage:manage");
+						requireCampaignMutationAccess(current, campaign.id);
+						requireFullSystemAccess(current, systemId);
+					},
+					llm: reviewer,
+					checkpointDb: options.db,
+					checkpointActor: ckpt.created_by || principal.username,
+					onCheckpoint: (updated) => {
+						lastCheckpoint = updated;
+					},
+				});
+				const refreshed = finalizedResumeCheckpoint(ckpt, lastCheckpoint);
+				send(response, refreshed?.status === "paused_llm_offline" ? 202 : 200, {
+					resumed: refreshed?.status === "completed",
+					taskKind: ckpt.task_kind,
+					checkpoint: refreshed ? checkpointViewForPrincipal(principal, refreshed) : null,
+					results: merged,
+				});
+				return true;
+			}
+			if (ckpt.task_kind === "campaign_report") {
+				requirePerm(principal, "reports:write");
+				const campaign = requireCampaignMutationAccess(principal, ckpt.target_id);
+				const narrator = options.llm || loadModelLibrary(options.dataDir).roles.reporter ? llm : undefined;
+				if (!narrator) throw new BusinessHttpError(503, "尚未配置报告汇总模型，无法续跑");
+				const scope = resolveUserScope(principal);
+				const payload = parseCheckpointPayload(ckpt.payload_json);
+				const existingReportId = typeof payload.reportId === "string" ? payload.reportId : undefined;
+				let lastCheckpoint: LlmTaskCheckpoint | undefined;
+				const archived = await archiveInspectionSummary({
+					campaignId: campaign.id,
+					inventory,
+					inspection,
+					reports,
+					agents: options.agentStore,
+					createdBy: ckpt.created_by || admin,
+					createdByRole: principal.role,
+					allowedSystemIds: scope.systemIds,
+					allowedComponentIds: scope.componentIds,
+					componentScopedSystemIds: scope.componentScopedSystemIds,
+					allowedNoticeIds: allowedNoticeIdsForIssues(principal),
+					authorizeBeforePersist: (systemIds) => {
+						const current = requireUnchangedAuthorization();
+						requirePerm(current, "reports:write");
+						requireCampaignMutationAccess(current, campaign.id);
+						for (const systemId of systemIds) requireSystemAccess(current, systemId);
+					},
+					llm: narrator,
+					checkpointDb: options.db,
+					...(existingReportId ? { updateReportId: existingReportId } : {}),
+					onCheckpoint: (updated) => {
+						lastCheckpoint = updated;
+					},
+				});
+				const refreshed = finalizedResumeCheckpoint(ckpt, lastCheckpoint);
+				send(response, refreshed?.status === "paused_llm_offline" ? 202 : 200, {
+					resumed: refreshed?.status === "completed",
+					taskKind: ckpt.task_kind,
+					checkpoint: refreshed ? checkpointViewForPrincipal(principal, refreshed) : null,
+					report: archived,
+				});
+				return true;
+			}
+			throw new BusinessHttpError(400, "不支持的断点任务类型");
 		}
 		const noticeId = idPath(pathname, "/api/notices");
 		if (noticeId && readMethod(request, "GET")) {
@@ -1940,6 +2614,9 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				const input = campaignSchema.parse(await jsonBody(request));
 				if (input.deadlineAt <= Date.now()) throw new BusinessHttpError(400, "Campaign deadline must be in the future");
 				const notice = input.noticeId ? requireNoticeAccess(principal, input.noticeId) : null;
+				if (notice && notice.parse_status === "pending_llm") {
+					throw new BusinessHttpError(409, "该排查通知因大模型断联暂存，尚未完成解析，请先点击续跑解析后再创建专项");
+				}
 				const extracted = notice ? storedNoticeSchema.parse(JSON.parse(notice.extracted_json) as unknown) : null;
 				const entries =
 					input.checklistItems ??
@@ -1966,6 +2643,17 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						if (!validateProbeSpec(item.probeKey, item.probeParams)) {
 							throw new BusinessHttpError(400, `检查项「${item.title}」的只读核查参数不合规或触发安全限制`);
 						}
+					}
+				}
+				const hasFileContentProbe = checklist.some(
+					(item) => item.probeKey === "readonly_command" && item.probeParams?.commandId === "file_grep",
+				);
+				if (hasFileContentProbe) {
+					if (principal.role !== "admin") {
+						throw new BusinessHttpError(403, "仅管理员可批准读取终端配置文件内容的只读探针");
+					}
+					if (input.approveFileContentProbe !== true) {
+						throw new BusinessHttpError(400, "必须显式确认批准 file_grep 只读文件内容核查");
 					}
 				}
 				const now = Date.now();
@@ -2046,6 +2734,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 							requireFullSystemAccess(current, systemId);
 						},
 						refreshInventory: true,
+						requestedBy: principal.username,
 					});
 				} else {
 					const fullIds = new Set(
@@ -2065,6 +2754,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 								requireFullSystemAccess(current, systemId);
 							},
 							refreshInventory: true,
+							requestedBy: principal.username,
 						});
 					} else {
 						autoInspectSkippedReason = "当前账号仅具备单组件范围权限，已跳过整机终端自动核查";
@@ -2117,7 +2807,10 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				requirePerm(principal, "campaigns:manage");
 				const campaign = requireCampaignMutationAccess(principal, campaignActionId);
 				const notice = campaign.notice_id ? inspection.notices.get(campaign.notice_id) : undefined;
-				const extracted = notice ? storedNoticeSchema.parse(JSON.parse(notice.extracted_json) as unknown) : null;
+				const extracted =
+					notice && notice.parse_status !== "pending_llm"
+						? storedNoticeSchema.parse(JSON.parse(notice.extracted_json) as unknown)
+						: null;
 				const matcher =
 					options.llm || loadModelLibrary(options.dataDir).roles.matcher ? createLlmSemanticMatcher(llm) : undefined;
 				const scope = resolveUserScope(principal);
@@ -2132,6 +2825,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						throw new BusinessHttpError(403, "仅组件级权限不可覆盖包含其他组件的系统级命中记录");
 					}
 				}
+				let matchCheckpoint: LlmTaskCheckpoint | undefined;
 				const matches = await matchCampaign({
 					campaignId: campaign.id,
 					products: extracted?.affectedProducts.map(present) ?? [],
@@ -2142,7 +2836,16 @@ export function createBusinessApi(options: BusinessApiOptions) {
 					allowedComponentIds: scope.componentIds,
 					componentScopedSystemIds: scope.componentScopedSystemIds,
 					authorizeSystem: (systemId) => assertMatchingSystem(campaign.id, systemId),
-					...(matcher ? { semantic: matcher } : {}),
+					...(matcher
+						? {
+								semantic: matcher,
+								checkpointDb: options.db,
+								checkpointActor: principal.username,
+								onCheckpoint: (updated: LlmTaskCheckpoint) => {
+									matchCheckpoint = updated;
+								},
+							}
+						: {}),
 				});
 				const safeMatches =
 					principal.role === "admin"
@@ -2150,7 +2853,10 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						: matches
 								.map((m) => sanitizeMatchForPrincipal(principal, scope, m))
 								.filter((m): m is ImpactMatch => m !== null);
-				send(response, 200, { matches: safeMatches });
+				send(response, 200, {
+					matches: safeMatches,
+					...(matchCheckpoint ? { llmCheckpoint: checkpointViewForPrincipal(principal, matchCheckpoint) } : {}),
+				});
 				return true;
 			}
 			if (action === "matches" && readMethod(request, "GET")) {
@@ -2216,6 +2922,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						requireFullSystemAccess(current, systemId);
 					},
 					...(input.refreshInventory !== undefined ? { refreshInventory: input.refreshInventory } : {}),
+					requestedBy: current.username,
 				});
 				send(response, 200, report);
 				return true;
@@ -2240,6 +2947,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				try {
 					sent = await dispatch.createAndSend({
 						...present({ campaignId: campaign.id, ...input }),
+						requestedBy: principal.username,
 						...(principal.role !== "admin" ? { canUseAgent: (agentId) => canManageAgent(principal, agentId) } : {}),
 						assertCanContinue: (agentId) => {
 							const current = requireUnchangedAuthorization();
@@ -2301,6 +3009,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				if (fullSystemIds?.size === 0) {
 					throw new BusinessHttpError(403, "当前账号没有可研判整系统结果的业务系统");
 				}
+				let triageCheckpoint: LlmTaskCheckpoint | undefined;
 				const merged = await triageCampaign({
 					campaignId: campaign.id,
 					inspection,
@@ -2314,9 +3023,21 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						requireCampaignMutationAccess(current, campaign.id);
 						requireFullSystemAccess(current, systemId);
 					},
-					...(reviewer ? { llm: reviewer } : {}),
+					...(reviewer
+						? {
+								llm: reviewer,
+								checkpointDb: options.db,
+								checkpointActor: principal.username,
+								onCheckpoint: (updated: LlmTaskCheckpoint) => {
+									triageCheckpoint = updated;
+								},
+							}
+						: {}),
 				});
-				send(response, 200, { results: merged });
+				send(response, 200, {
+					results: merged,
+					...(triageCheckpoint ? { llmCheckpoint: checkpointViewForPrincipal(principal, triageCheckpoint) } : {}),
+				});
 				return true;
 			}
 			if (action === "ledger" && readMethod(request, "GET")) {
@@ -2363,13 +3084,14 @@ export function createBusinessApi(options: BusinessApiOptions) {
 				const campaign = requireCampaignMutationAccess(principal, campaignActionId);
 				const narrator = options.llm || loadModelLibrary(options.dataDir).roles.reporter ? llm : undefined;
 				const scope = resolveUserScope(principal);
+				let reportCheckpoint: LlmTaskCheckpoint | undefined;
 				const archived = await archiveInspectionSummary({
 					campaignId: campaign.id,
 					inventory,
 					inspection,
 					reports,
 					agents: options.agentStore,
-					createdBy: admin,
+					createdBy: principal.username,
 					createdByRole: principal.role,
 					allowedSystemIds: scope.systemIds,
 					allowedComponentIds: scope.componentIds,
@@ -2381,9 +3103,20 @@ export function createBusinessApi(options: BusinessApiOptions) {
 						requireCampaignMutationAccess(current, campaign.id);
 						for (const systemId of systemIds) requireSystemAccess(current, systemId);
 					},
-					...(narrator ? { llm: narrator } : {}),
+					...(narrator
+						? {
+								llm: narrator,
+								checkpointDb: options.db,
+								onCheckpoint: (updated: LlmTaskCheckpoint) => {
+									reportCheckpoint = updated;
+								},
+							}
+						: {}),
 				});
-				send(response, 201, archived);
+				send(response, 201, {
+					...archived,
+					...(reportCheckpoint ? { llmCheckpoint: checkpointViewForPrincipal(principal, reportCheckpoint) } : {}),
+				});
 				return true;
 			}
 		}
@@ -2757,6 +3490,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 								assertRemediationCurrent(currentTaskId, "remediation:submit", agentId);
 							},
 							principal.role === "admin" ? undefined : (agentId) => canManageAgent(principal, agentId),
+							principal.username,
 						),
 					);
 					return true;
@@ -2787,6 +3521,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 								assertRemediationCurrent(currentTaskId, "remediation:retest", agentId);
 							},
 							principal.role === "admin" ? undefined : (agentId) => canManageAgent(principal, agentId),
+							principal.username,
 						),
 					);
 					return true;
@@ -2822,6 +3557,8 @@ export function createBusinessApi(options: BusinessApiOptions) {
 		canManageAgentToken,
 		canAccessSystem,
 		canManageSystem,
+		authorizeJobReplay,
+		applyDurableJobResult,
 		enrichPrincipalScope,
 		close: () => remediation.close(),
 		inventory,

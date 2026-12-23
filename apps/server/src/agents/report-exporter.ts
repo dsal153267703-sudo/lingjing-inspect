@@ -1,5 +1,6 @@
 /** Scoped four-sheet ledger, built-in inspection-summary report archive, and Word/Excel report exporters. */
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import ExcelJS from "exceljs";
 import { z } from "zod";
 import type { createAgentStore } from "../agent-store.js";
@@ -8,7 +9,13 @@ import type { createInspectionStore, InspectionResult, RemediationTask } from ".
 import type { createInventoryStore, SystemAsset } from "../inventory-store.js";
 import { collectAllPages } from "../lib/pagination.js";
 import { safeSpreadsheetCell, stripAllControls } from "../lib/text-sanitize.js";
-import type { StructuredLlm } from "../llm/llm-client.js";
+import {
+	computeScopeHash,
+	createLlmCheckpointStore,
+	type LlmTaskCheckpoint,
+	parseCheckpointPayload,
+} from "../llm/checkpoint-store.js";
+import { isLlmTransientDisconnectError, type StructuredLlm } from "../llm/llm-client.js";
 import type { createReportStore, InspectionReport } from "../report-store.js";
 import { remediationStatusLabel as sharedRemediationStatusLabel, styleWorksheetHeader } from "./export-shared.js";
 import { collectInventoryAssetIssues } from "./inventory-exporter.js";
@@ -318,6 +325,11 @@ export async function archiveInspectionSummary(options: {
 	llm?: StructuredLlm;
 	reporter?: ReportNarrator;
 	authorizeBeforePersist?: (systemIds: readonly string[]) => void;
+	/** Optional SQLite handle so LLM outage during narrative generation records a resumable checkpoint. */
+	checkpointDb?: DatabaseSync;
+	onCheckpoint?: (checkpoint: LlmTaskCheckpoint) => void;
+	/** Optional existing draft report ID to enrich in-place when resuming after LLM recovery. */
+	updateReportId?: string;
 }): Promise<InspectionReport> {
 	const campaign = options.inspection.campaigns.get(options.campaignId);
 	if (!campaign) throw new Error("Inspection campaign not found");
@@ -463,73 +475,181 @@ export async function archiveInspectionSummary(options: {
 		remediationTasks: remediation.length,
 	};
 	const narrator = options.reporter ?? (options.llm ? llmReportNarrator(options.llm) : undefined);
-	let narrative: { summary: string; limitations: string } | null = null;
-	if (narrator) {
-		try {
-			narrative = narrativeSchema.parse(await narrator(context));
-		} catch {
-			narrative = null;
+	const checkpointStore = narrator && options.checkpointDb ? createLlmCheckpointStore(options.checkpointDb) : null;
+	let reportCheckpointId: string | null = null;
+	if (checkpointStore) {
+		const scopeHash = computeScopeHash({
+			actor: reviewer,
+			systems: [...affectedSystemIds].sort(),
+			// A resumed narrative must be based on the exact report inputs, not
+			// merely the same campaign and reviewer after evidence changed.
+			context,
+			results,
+			matches,
+			remediation,
+			detailRows,
+		});
+		const prior = checkpointStore.find("campaign_report", campaign.id, scopeHash);
+		if (prior?.status === "completed") {
+			const reportId = parseCheckpointPayload(prior.payload_json).reportId;
+			const report = typeof reportId === "string" ? options.reports.get(reportId) : undefined;
+			if (report && report.campaign_id === campaign.id && report.created_by === reviewer) {
+				options.authorizeBeforePersist?.(affectedSystemIds);
+				options.onCheckpoint?.(prior);
+				return report;
+			}
 		}
+		const resumed = checkpointStore.beginOrResume({
+			taskKind: "campaign_report",
+			targetId: campaign.id,
+			scopeHash,
+			totalUnits: 1,
+			payload: {
+				campaignTitle: campaign.title,
+				...(options.updateReportId ? { reportId: options.updateReportId } : {}),
+			},
+			createdBy: reviewer,
+		});
+		reportCheckpointId = resumed.checkpoint.id;
 	}
-	options.authorizeBeforePersist?.(affectedSystemIds);
-	const markdown = [
-		`# ${markdownCell(campaign.title)} 排查报告初稿`,
-		"",
-		"## 范围与依据",
-		`- 专项 ID：${markdownCell(campaign.id)}`,
-		`- 范围：${markdownCell(campaign.scope_summary)}`,
-		`- 截止：${campaign.deadline_at ? new Date(campaign.deadline_at).toISOString() : "未设置"}`,
-		...(narrative ? [`- AI 摘要（待人工复核）：${markdownCell(narrative.summary)}`] : []),
-		"",
-		"## 受影响主机环境与应用组件明细",
-		"| 业务系统 | IP 地址与主机名 | 操作系统类型 | 受影响的应用（中间件 / 组件及问题版本） | 触发规则与判定依据 |",
-		"| --- | --- | --- | --- | --- |",
-		...(detailRows.length > 0 ? detailRows : ["| 暂无已确认受影响系统 | — | — | — | — |"]),
-		"",
-		"## 资产与 SBOM 对照",
-		"| 系统 | 影响依据 | 置信度 |",
-		"| --- | --- | --- |",
-		...matches.map(
-			(match) =>
-				`| ${markdownCell(options.inventory.getSystem(match.system_id)?.name ?? match.system_id)} | ${markdownCell(componentScoped?.has(match.system_id) ? "已分配组件命中" : match.reason)} | ${match.confidence.toFixed(2)} |`,
-		),
-		"",
-		"## 检查结论",
-		`- 已汇总条目：${results.length}；已人工终审：${results.length - counts.unreviewed}；未终审：${counts.unreviewed}`,
-		`- 确认命中：${counts.hit}；符合：${counts.clear}；不适用：${counts.na}；错误：${counts.error}`,
-		`- 疑似误报：${context.suspectedFp}；疑似漏报：${context.suspectedFn}（均需人工复核）`,
-		"",
-		"## 整改与复核",
-		"| 业务系统 | 整改事项 | 当前状态 | 整改期限 |",
-		"| --- | --- | --- | --- |",
-		...remediation.map(
-			(task) =>
-				`| ${markdownCell(options.inventory.getSystem(task.system_id)?.name ?? task.system_id)} | ${markdownCell(task.title)} | ${markdownCell(remediationStatusLabel(task.status))} | ${new Date(task.due_at).toISOString()} |`,
-		),
-		"",
-		"## 证据与文件清单",
-		"- 原始证据及附件保存在本专项结果记录中；本报告不复制凭据、密钥或未脱敏材料。",
-		"",
-		"## 未覆盖项及原因",
-		`- ${counts.unreviewed} 条未终审；缺少机检或自查证据的条目须人工复核；组件命中不等于漏洞已确认。`,
-		...(narrative ? [`- AI 补充限制（待人工复核）：${markdownCell(narrative.limitations)}`] : []),
-	].join("\n");
-	const prior = allRows((offset) => options.reports.listByCampaign(campaign.id, { limit: 200, offset })).find(
-		(row) => row.created_by === reviewer && row.markdown_content === markdown,
-	);
-	if (prior) return prior;
-	const created: InspectionReport = {
-		id: randomUUID(),
-		campaign_id: campaign.id,
-		title: `${campaign.title.slice(0, 100)} 排查报告初稿`,
-		markdown_content: markdown,
-		html_content: renderSafeMarkdown(markdown),
-		created_by: reviewer,
-		created_by_role: options.createdByRole ?? "admin",
-		scope_systems_json: JSON.stringify(affectedSystemIds),
-		created_at: Date.now(),
-	};
-	return options.reports.create(created);
+	try {
+		let narrative: { summary: string; limitations: string } | null = null;
+		let narrativeOutageError: unknown = null;
+		let narrativeFailureError: unknown = null;
+		if (narrator) {
+			try {
+				narrative = narrativeSchema.parse(await narrator(context));
+			} catch (error) {
+				narrative = null;
+				if (isLlmTransientDisconnectError(error)) {
+					narrativeOutageError = error;
+				} else {
+					narrativeFailureError = error;
+				}
+			}
+		}
+		options.authorizeBeforePersist?.(affectedSystemIds);
+		const markdown = [
+			`# ${markdownCell(campaign.title)} 排查报告初稿`,
+			"",
+			"## 范围与依据",
+			`- 专项 ID：${markdownCell(campaign.id)}`,
+			`- 范围：${markdownCell(campaign.scope_summary)}`,
+			`- 截止：${campaign.deadline_at ? new Date(campaign.deadline_at).toISOString() : "未设置"}`,
+			...(narrative ? [`- AI 摘要（待人工复核）：${markdownCell(narrative.summary)}`] : []),
+			"",
+			"## 受影响主机环境与应用组件明细",
+			"| 业务系统 | IP 地址与主机名 | 操作系统类型 | 受影响的应用（中间件 / 组件及问题版本） | 触发规则与判定依据 |",
+			"| --- | --- | --- | --- | --- |",
+			...(detailRows.length > 0 ? detailRows : ["| 暂无已确认受影响系统 | — | — | — | — |"]),
+			"",
+			"## 资产与 SBOM 对照",
+			"| 系统 | 影响依据 | 置信度 |",
+			"| --- | --- | --- |",
+			...matches.map(
+				(match) =>
+					`| ${markdownCell(options.inventory.getSystem(match.system_id)?.name ?? match.system_id)} | ${markdownCell(componentScoped?.has(match.system_id) ? "已分配组件命中" : match.reason)} | ${match.confidence.toFixed(2)} |`,
+			),
+			"",
+			"## 检查结论",
+			`- 已汇总条目：${results.length}；已人工终审：${results.length - counts.unreviewed}；未终审：${counts.unreviewed}`,
+			`- 确认命中：${counts.hit}；符合：${counts.clear}；不适用：${counts.na}；错误：${counts.error}`,
+			`- 疑似误报：${context.suspectedFp}；疑似漏报：${context.suspectedFn}（均需人工复核）`,
+			"",
+			"## 整改与复核",
+			"| 业务系统 | 整改事项 | 当前状态 | 整改期限 |",
+			"| --- | --- | --- | --- |",
+			...remediation.map(
+				(task) =>
+					`| ${markdownCell(options.inventory.getSystem(task.system_id)?.name ?? task.system_id)} | ${markdownCell(task.title)} | ${markdownCell(remediationStatusLabel(task.status))} | ${new Date(task.due_at).toISOString()} |`,
+			),
+			"",
+			"## 证据与文件清单",
+			"- 原始证据及附件保存在本专项结果记录中；本报告不复制凭据、密钥或未脱敏材料。",
+			"",
+			"## 未覆盖项及原因",
+			`- ${counts.unreviewed} 条未终审；缺少机检或自查证据的条目须人工复核；组件命中不等于漏洞已确认。`,
+			...(narrative ? [`- AI 补充限制（待人工复核）：${markdownCell(narrative.limitations)}`] : []),
+		].join("\n");
+		// Archive row and checkpoint cursor are a single commit. A manager crash
+		// cannot leave a report whose interrupted LLM work appears completed.
+		if (options.checkpointDb) options.checkpointDb.exec("SAVEPOINT llm_report_commit");
+		let reportCommitOpen = Boolean(options.checkpointDb);
+		let updatedCheckpoint: LlmTaskCheckpoint | undefined;
+		try {
+			let savedReport: InspectionReport;
+			if (options.updateReportId && narrative) {
+				const existingDraft = options.reports.get(options.updateReportId);
+				if (existingDraft && existingDraft.campaign_id === campaign.id && existingDraft.created_by === reviewer) {
+					const updated = options.reports.update(existingDraft.id, {
+						markdown_content: markdown,
+						html_content: renderSafeMarkdown(markdown),
+					});
+					savedReport = updated ?? existingDraft;
+				} else {
+					savedReport = options.reports.create({
+						id: randomUUID(),
+						campaign_id: campaign.id,
+						title: `${campaign.title.slice(0, 100)} 排查报告初稿`,
+						markdown_content: markdown,
+						html_content: renderSafeMarkdown(markdown),
+						created_by: reviewer,
+						created_by_role: options.createdByRole ?? "admin",
+						scope_systems_json: JSON.stringify(affectedSystemIds),
+						created_at: Date.now(),
+					});
+				}
+			} else {
+				const prior = allRows((offset) => options.reports.listByCampaign(campaign.id, { limit: 200, offset })).find(
+					(row) => row.created_by === reviewer && row.markdown_content === markdown,
+				);
+				savedReport =
+					prior ??
+					options.reports.create({
+						id: randomUUID(),
+						campaign_id: campaign.id,
+						title: `${campaign.title.slice(0, 100)} 排查报告初稿`,
+						markdown_content: markdown,
+						html_content: renderSafeMarkdown(markdown),
+						created_by: reviewer,
+						created_by_role: options.createdByRole ?? "admin",
+						scope_systems_json: JSON.stringify(affectedSystemIds),
+						created_at: Date.now(),
+					});
+			}
+			if (checkpointStore && reportCheckpointId) {
+				if (narrativeOutageError) {
+					const paused = checkpointStore.markPausedOffline(reportCheckpointId, narrativeOutageError, new Set(), 1, {
+						reportId: savedReport.id,
+					});
+					if (paused) updatedCheckpoint = paused;
+				} else if (narrativeFailureError) {
+					const failed = checkpointStore.markFailed(reportCheckpointId, narrativeFailureError);
+					if (failed) updatedCheckpoint = failed;
+				} else {
+					const done = checkpointStore.markCompleted(reportCheckpointId, new Set([savedReport.id]), 1, {
+						reportId: savedReport.id,
+					});
+					if (done) updatedCheckpoint = done;
+				}
+			}
+			if (reportCommitOpen) {
+				options.checkpointDb?.exec("RELEASE SAVEPOINT llm_report_commit");
+				reportCommitOpen = false;
+			}
+			if (updatedCheckpoint) options.onCheckpoint?.(updatedCheckpoint);
+			return savedReport;
+		} catch (error) {
+			if (reportCommitOpen) {
+				options.checkpointDb?.exec("ROLLBACK TO SAVEPOINT llm_report_commit");
+				options.checkpointDb?.exec("RELEASE SAVEPOINT llm_report_commit");
+			}
+			throw error;
+		}
+	} catch (error) {
+		if (checkpointStore && reportCheckpointId) checkpointStore.abandon(reportCheckpointId, error);
+		throw error;
+	}
 }
 
 interface ParsedReportBlock {

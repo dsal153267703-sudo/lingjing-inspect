@@ -52,11 +52,21 @@ type Client struct {
 	HeartbeatInterval time.Duration // zero means 10 seconds
 	ReadTimeout       time.Duration // zero means max(3*interval, 30s) when interval>=1s, else 5s
 	GuardAlive        func() bool   // when set, a failed local guard pulse fails the session closed
+	OnConnected       func(context.Context) // invoked asynchronously after welcome to flush durable job results
 	OnError           func(error)
 	Outgoing          <-chan Outbound
 	activeMu          sync.RWMutex
 	active            sessionWriter
 	lastConnectedAt   time.Time
+	taskSemOnce       sync.Once
+	taskSem           chan struct{}
+}
+
+func (c *Client) getTaskSem() chan struct{} {
+	c.taskSemOnce.Do(func() {
+		c.taskSem = make(chan struct{}, 2)
+	})
+	return c.taskSem
 }
 
 func (c *Client) Connected() bool {
@@ -275,6 +285,13 @@ func (c *Client) RunOnce(ctx context.Context) error {
 	defer func() { c.activeMu.Lock(); c.active = nil; c.activeMu.Unlock() }()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
+	if c.OnConnected != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.OnConnected(sessionCtx)
+		}()
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -337,15 +354,9 @@ func (c *Client) RunOnce(ctx context.Context) error {
 			}
 		}
 	}()
-	taskSem := make(chan struct{}, 2)
-	taskErrCh := make(chan error, 1)
+	taskSem := c.getTaskSem()
 	defer func() { stopSession(); close(stop); wg.Wait() }()
 	for {
-		select {
-		case taskErr := <-taskErrCh:
-			return taskErr
-		default:
-		}
 		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 			return err
 		}
@@ -365,33 +376,26 @@ func (c *Client) RunOnce(ctx context.Context) error {
 		}
 		switch frame.(type) {
 		case protocol.SBOMCollect, protocol.ReadOnlyProbe:
-			// Run potentially long-running read-only scans off the read loop so
-			// Pong frames and exit-authorization messages remain timely.
+			// Run potentially long-running read-only scans off the read loop and
+			// decoupled from sessionCtx so a transient WS disconnect NEVER aborts
+			// an in-progress scan; the result persists in joboutbox and flushes on reconnect.
 			select {
 			case taskSem <- struct{}{}:
 			case <-sessionCtx.Done():
 				return sessionCtx.Err()
 			}
-			wg.Add(1)
 			go func(f any) {
-				defer wg.Done()
 				defer func() { <-taskSem }()
-				outputs, handleErr := c.Handle(sessionCtx, f)
+				outputs, handleErr := c.Handle(ctx, f)
 				if handleErr != nil {
-					select {
-					case taskErrCh <- handleErr:
-					default:
-					}
-					_ = conn.Close()
+					c.report(handleErr)
 					return
 				}
 				for _, out := range outputs {
-					if writeErr := write(sessionCtx, out); writeErr != nil {
-						select {
-						case taskErrCh <- writeErr:
-						default:
-						}
-						_ = conn.Close()
+					if writeErr := c.Submit(ctx, out); writeErr != nil {
+						// Transient disconnect during delivery is non-fatal when backed by
+						// durable joboutbox: the exact payload will be flushed on reconnect.
+						c.report(writeErr)
 						return
 					}
 				}

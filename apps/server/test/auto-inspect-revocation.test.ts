@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest, type IncomingHttpHeaders } from "node:https";
@@ -562,8 +562,28 @@ describe("auto-inspect in-flight revocation", () => {
 						done: true,
 					}),
 				);
-				agent.ws.send(JSON.stringify({ t: "result", reqId: directSbom?.reqId, ok: true }));
-				expect((await collect).status).toBe(403);
+				agent.ws.send(
+					JSON.stringify({
+						t: "result",
+						reqId: directSbom?.reqId,
+						ok: true,
+						jobKind: "sbom",
+						sha256: createHash("sha256").update(sbomBytes).digest("hex"),
+					}),
+				);
+				const accepted = await collect;
+				expect(accepted.status).toBe(202);
+				const reqId = string(object(accepted.body).reqId);
+				for (let attempt = 0; attempt < 100; attempt += 1) {
+					const status = await api(f.origin, "GET", `/api/agent-jobs/${reqId}`, undefined, adminCookie);
+					if (object(object(status.body).job).status === "cancelled_revoked") break;
+					await new Promise((done) => setTimeout(done, 10));
+				}
+				const cancelledJob = await api(f.origin, "GET", `/api/agent-jobs/${reqId}`, undefined, adminCookie);
+				expect(object(object(cancelledJob.body).job).status).toBe("cancelled_revoked");
+				expect(
+					(await api(f.origin, "GET", `/api/agent-jobs/${reqId}`, undefined, cookie(sbomLogin.headers))).status,
+				).toBe(403);
 				const sbomView = await api(f.origin, "GET", `/api/inventory/systems/${systemId}/sbom`, undefined, adminCookie);
 				expect(sbomView.status).toBe(200);
 				expect(object(sbomView.body).components).toEqual([]);

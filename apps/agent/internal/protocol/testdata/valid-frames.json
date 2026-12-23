@@ -25,6 +25,13 @@
 		{ "t": "sbom_report", "reqId": "req-1", "totalBytes": 1024 },
 		{ "t": "data", "reqId": "req-1", "seq": 0, "b64": "YQ==", "done": true },
 		{ "t": "result", "reqId": "req-1", "ok": true },
+		{
+			"t": "result",
+			"reqId": "req-1b",
+			"ok": true,
+			"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"jobKind": "probe"
+		},
 		{ "t": "exit_verify", "reqId": "req-2", "authId": "auth-1", "code": "01234567", "mode": "online" },
 		{ "t": "exit_verify", "reqId": "req-3", "code": "01234567", "mode": "offline_challenge", "challenge": "ABC123" },
 		{
@@ -66,6 +73,12 @@
 				"signature": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 			}
 		},
-		{ "t": "exit_denied", "reqId": "req-7", "reason": "locked", "lockedUntil": 1700000300000 }
+		{ "t": "exit_denied", "reqId": "req-7", "reason": "locked", "lockedUntil": 1700000300000 },
+		{
+			"t": "job_ack",
+			"reqId": "req-1b",
+			"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"status": "accepted"
+		}
 	]
 }

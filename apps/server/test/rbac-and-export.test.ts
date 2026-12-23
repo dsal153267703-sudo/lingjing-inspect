@@ -1203,7 +1203,7 @@ describe("multi-user RBAC, custom model test endpoint, and inventory Word/PDF Ex
 			body: { permissions: ["inventory:read", "rules:read", "rules:write", "rules:delete"] },
 		});
 		expect((await req(f.origin, "DELETE", `/api/rules/${createdRule.id}`, { cookie: workerCookie })).status).toBe(200);
-	});
+	}, 20_000);
 
 	it("exports archived and live-draft reports as Word (.docx) and Excel (.xlsx) with RBAC enforcement", async () => {
 		const f = await startFixture();

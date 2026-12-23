@@ -62,13 +62,74 @@ func discoverRunningProcesses(ctx context.Context) []RunningProcess {
 		if name == "" {
 			continue
 		}
-		result = append(result, RunningProcess{
-			PID:     pid,
-			Name:    name,
-			ExePath: exe,
-			WorkDir: cwd,
-			Args:    args,
-		})
+		proc := RunningProcess{
+			PID:         pid,
+			StartMarker: processStartMarker(pid),
+			Name:        name,
+			ExePath:     exe,
+			WorkDir:     cwd,
+			Args:        args,
+		}
+		if IsRuntimeFrameworkProcess(name) {
+			// Strictly read-only /proc inspection (never ptrace, never signal, zero downtime):
+			// 1. Safe allowlisted runtime-home env vars only (secrets/passwords/tokens discarded).
+			if rawEnv, envErr := readSmallRegularFile(filepath.Join(base, "environ"), 64<<10); envErr == nil && len(rawEnv) > 0 {
+				if parsedEnv := ParseSafeRuntimeEnv(rawEnv); len(parsedEnv) > 0 {
+					proc.Env = parsedEnv
+				}
+			}
+			// 2. Loaded JAR/WAR/EAR/WHL/DLL paths from /proc/<pid>/maps + /proc/<pid>/fd.
+			proc.MappedFiles = collectProcMappedArtifacts(base)
+			if proc.WorkDir == "" {
+				if dirs := InferAppWorkDirs(name, args); len(dirs) > 0 {
+					proc.WorkDir = dirs[0]
+				}
+			}
+		}
+		result = append(result, proc)
 	}
 	return result
+}
+
+func processStartMarker(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil || len(raw) > 16<<10 {
+		return ""
+	}
+	return parseLinuxProcStartMarker(raw)
+}
+
+func collectProcMappedArtifacts(procBase string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if len(out) >= 256 || p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	if rawMaps, err := readSmallRegularFile(filepath.Join(procBase, "maps"), 2<<20); err == nil && len(rawMaps) > 0 {
+		for _, p := range ParseProcMapsJARs(bytes.NewReader(rawMaps)) {
+			add(p)
+		}
+	}
+	if fdEntries, err := os.ReadDir(filepath.Join(procBase, "fd")); err == nil {
+		for i, fd := range fdEntries {
+			if i >= 256 || len(out) >= 256 {
+				break
+			}
+			target, linkErr := os.Readlink(filepath.Join(procBase, "fd", fd.Name()))
+			if linkErr != nil || !filepath.IsAbs(target) || strings.HasSuffix(target, " (deleted)") {
+				continue
+			}
+			if isInspectableMappedArtifact(target) {
+				add(filepath.Clean(target))
+			}
+		}
+	}
+	return out
 }

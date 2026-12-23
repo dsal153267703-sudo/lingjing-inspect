@@ -58,6 +58,7 @@ export interface CheckAgent {
 	abnormalRecovered?: boolean;
 	abnormalCount?: number;
 	lastAbnormalAt?: number | null;
+	pendingJobsCount?: number;
 	tokenId?: string;
 }
 
@@ -89,8 +90,28 @@ interface AgentDetail {
 }
 interface AgentResult {
 	ok: boolean;
-	data?: { type: "Buffer"; data: number[] } | string;
+	reqId?: string;
+	status?: "queued" | "dispatched" | "completed" | "failed" | "cancelled_revoked";
+	queued?: boolean;
+	resultBytes?: number;
+	resultSha256?: string;
+	evidenceUrl?: string;
 	error?: string;
+}
+interface ManualJobLookup {
+	job: { id: string; status: string; error_message?: string | null } | null;
+	output: {
+		outcome: string;
+		result_sha256: string;
+		result_bytes: number;
+		captured_at: number;
+	} | null;
+	evidenceDownloadAvailable: boolean;
+}
+interface ManualJobSummary {
+	id: string;
+	status: string;
+	manualRequest: boolean;
 }
 type Platform = "linux-amd64" | "linux-arm64" | "windows-amd64";
 type Scope = SbomScope;
@@ -155,6 +176,8 @@ function defaultParamsForProbe(probeKey: ProbeKey): Record<string, string | numb
 			return {};
 		case "config_grep":
 			return { config: "os-release", pattern: "VERSION" };
+		case "readonly_command":
+			return { commandId: "package_version", subject: "nginx" };
 	}
 }
 function safeParseProbeJson(raw: string): Record<string, unknown> {
@@ -171,7 +194,7 @@ const initialDraft: EnrollmentDraft = {
 	osType: "linux",
 	osDistro: "",
 	osArch: "amd64",
-	agentVersion: "1.1.0",
+	agentVersion: "1.2.0",
 	label: "",
 	managerUrl: "",
 	systemId: "",
@@ -277,13 +300,57 @@ export function installationParameters(enrollment: Enrollment, managerUrl: strin
 	);
 }
 
-function resultText(result: AgentResult): string {
-	if (!result.ok) return result.error ?? "核查失败";
-	if (typeof result.data === "string") return result.data;
-	if (result.data?.type === "Buffer" && Array.isArray(result.data.data)) {
-		return new TextDecoder().decode(new Uint8Array(result.data.data));
+export function resultText(result: AgentResult): string {
+	const id = result.reqId ? `任务 ${result.reqId}。` : "";
+	if (result.queued || result.status === "queued" || result.status === "dispatched")
+		return `${id}任务已持久排队或下发，尚未证明终端扫描完成；请稍后刷新任务状态。`;
+	if (!result.ok) return `${id}${result.error ?? "核查失败，需查看任务与审计状态"}`;
+	if (result.status === "completed")
+		return `${id}终端结果已持久化（${result.resultBytes ?? "未知"} 字节，SHA-256：${result.resultSha256 ?? "未返回"}）。原始证据需按权限另行下载。`;
+	return `${id}尚未取得可证明扫描完成的结果，请查看任务状态。`;
+}
+
+async function manualRequestId(agentId: string, kind: "sbom" | "probe", payload: unknown): Promise<string> {
+	const bytes = new TextEncoder().encode(JSON.stringify({ agentId, kind, payload }));
+	if (!globalThis.crypto?.subtle || !globalThis.crypto.randomUUID)
+		throw new Error("浏览器安全随机数或摘要接口不可用，无法保证重试不重复下发");
+	const digest = Array.from(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes)))
+		.map((byte) => byte.toString(16).padStart(2, "0"))
+		.join("");
+	const storageKey = `agent-manual-pending:${agentId}:${kind}`;
+	try {
+		const previous = window.sessionStorage.getItem(storageKey);
+		if (previous) {
+			const parsed: unknown = JSON.parse(previous);
+			if (
+				parsed &&
+				typeof parsed === "object" &&
+				"digest" in parsed &&
+				parsed.digest === digest &&
+				"requestId" in parsed &&
+				typeof parsed.requestId === "string" &&
+				/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(parsed.requestId)
+			)
+				return parsed.requestId;
+		}
+	} catch {
+		// Private browsing can disable storage; the server still validates a new UUID and payload digest.
 	}
-	return "终端已响应，但未返回可显示的内容";
+	const requestId = globalThis.crypto.randomUUID();
+	try {
+		window.sessionStorage.setItem(storageKey, JSON.stringify({ digest, requestId }));
+	} catch {
+		// In this case a browser restart cannot replay the same request ID automatically.
+	}
+	return requestId;
+}
+
+function clearManualRequestId(agentId: string, kind: "sbom" | "probe"): void {
+	try {
+		window.sessionStorage.removeItem(`agent-manual-pending:${agentId}:${kind}`);
+	} catch {
+		// The visible job ID and server-side job ledger remain available.
+	}
 }
 
 function guardSecretFile(secret: string): string {
@@ -331,6 +398,9 @@ export function AgentsPage({
 		JSON.stringify(defaultParamsForProbe("software_inventory_search"), null, 2),
 	);
 	const [output, setOutput] = useState("");
+	const [manualReqId, setManualReqId] = useState("");
+	const [manualEvidenceAvailable, setManualEvidenceAvailable] = useState(false);
+	const [manualJobs, setManualJobs] = useState<ManualJobSummary[]>([]);
 	const [downloadingPlatform, setDownloadingPlatform] = useState<Platform | null>(null);
 	const [downloadingManual, setDownloadingManual] = useState(false);
 	const [error, setError] = useState("");
@@ -401,6 +471,80 @@ export function AgentsPage({
 		void run(async () => {
 			setSelected(await apiJson<AgentDetail>(agentPath(id)));
 			setOutput("");
+			try {
+				const last = typeof window === "undefined" ? "" : (window.sessionStorage.getItem(`agent-job:${id}`) ?? "");
+				const pending = ["sbom", "probe"]
+					.map((kind) => {
+						const text = window.sessionStorage.getItem(`agent-manual-pending:${id}:${kind}`);
+						if (!text) return "";
+						const parsed: unknown = JSON.parse(text);
+						return parsed && typeof parsed === "object" && "requestId" in parsed && typeof parsed.requestId === "string"
+							? parsed.requestId
+							: "";
+					})
+					.find(Boolean);
+				setManualReqId(last || pending || "");
+			} catch {
+				setManualReqId("");
+			}
+			setManualEvidenceAvailable(false);
+			if (canManage) {
+				try {
+					const recent = await apiJson<{ jobs: ManualJobSummary[] }>(
+						`/api/agent-jobs?agentId=${encodeURIComponent(id)}`,
+					);
+					setManualJobs(recent.jobs.filter((job) => job.manualRequest));
+				} catch {
+					setManualJobs([]);
+				}
+			}
+		});
+	const rememberManualJob = (agentId: string, result: AgentResult) => {
+		if (result.reqId) {
+			setManualReqId(result.reqId);
+			try {
+				if (typeof window !== "undefined") window.sessionStorage.setItem(`agent-job:${agentId}`, result.reqId);
+			} catch {
+				// A private browser may disable storage; the task remains searchable by its visible reqId.
+			}
+		}
+		setManualEvidenceAvailable(Boolean(result.evidenceUrl && result.status === "completed"));
+		if (result.reqId) {
+			setManualJobs((rows) => {
+				const next = rows.filter((row) => row.id !== result.reqId);
+				return [{ id: result.reqId ?? "", status: result.status ?? "queued", manualRequest: true }, ...next].slice(
+					0,
+					100,
+				);
+			});
+		}
+		setOutput(resultText(result).slice(0, 100_000));
+	};
+	const refreshManualJob = () =>
+		void run(async () => {
+			if (!selected || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(manualReqId))
+				throw new Error("请填写合法的任务编号");
+			const detail = await apiJson<ManualJobLookup>(
+				`${agentPath(selected.agent.id)}/jobs/${encodeURIComponent(manualReqId)}`,
+			);
+			setManualEvidenceAvailable(detail.evidenceDownloadAvailable);
+			if (detail.job) {
+				setManualJobs((rows) =>
+					rows.map((row) => (row.id === manualReqId ? { ...row, status: detail.job?.status ?? row.status } : row)),
+				);
+			}
+			const jobStatus = detail.job?.status ?? "不存在或已转隔离证据";
+			const evidence = detail.output
+				? `；已保存 ${detail.output.result_bytes} 字节，SHA-256：${detail.output.result_sha256}`
+				: "；尚无可下载的已持久化输出";
+			setOutput(`任务 ${manualReqId}：${jobStatus}${evidence}。${detail.job?.error_message ?? ""}`);
+		});
+	const downloadManualEvidence = () =>
+		void run(async () => {
+			if (!selected || !manualEvidenceAvailable || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(manualReqId))
+				throw new Error("请先刷新并确认该任务证据已持久化");
+			const blob = await apiBinary(`${agentPath(selected.agent.id)}/jobs/${encodeURIComponent(manualReqId)}/evidence`);
+			downloadBlob(blob, `agent-${selected.agent.id}-job-${manualReqId}.bin`);
 		});
 	const enroll = () =>
 		void run(async () => {
@@ -495,11 +639,15 @@ export function AgentsPage({
 	const collectSbom = (targetScopes: Scope[]) =>
 		void run(async () => {
 			if (!selected || targetScopes.length === 0) throw new Error("请选择终端和至少一项采集范围");
-			const result = await postJson<AgentResult>(`${agentPath(selected.agent.id)}/sbom`, {
+			const agentId = selected.agent.id;
+			const payload = {
 				scopes: targetScopes,
 				timeoutMs: 120_000,
-			});
-			setOutput(resultText(result).slice(0, 100_000));
+			};
+			const requestId = await manualRequestId(agentId, "sbom", payload);
+			const result = await postJson<AgentResult>(`${agentPath(agentId)}/sbom`, { ...payload, requestId });
+			rememberManualJob(agentId, result);
+			clearManualRequestId(agentId, "sbom");
 		});
 	const collect = () => collectSbom(scopes);
 	const runFullDiskEdrCollect = () => {
@@ -530,12 +678,16 @@ export function AgentsPage({
 				probe === "file_indicator_check" || probe === "config_audit" || probe === "software_inventory_search"
 					? 90_000
 					: 30_000;
-			const result = await postJson<AgentResult>(`${agentPath(selected.agent.id)}/readonly-probe`, {
+			const agentId = selected.agent.id;
+			const payload = {
 				probeKey: probe,
 				params,
 				timeoutMs,
-			});
-			setOutput(resultText(result).slice(0, 100_000));
+			};
+			const requestId = await manualRequestId(agentId, "probe", payload);
+			const result = await postJson<AgentResult>(`${agentPath(agentId)}/readonly-probe`, { ...payload, requestId });
+			rememberManualJob(agentId, result);
+			clearManualRequestId(agentId, "probe");
 		});
 	const managerUrl =
 		draft.managerUrl ||
@@ -600,9 +752,14 @@ export function AgentsPage({
 							{
 								title: "在线状态",
 								key: "status",
-								width: 92,
+								width: 120,
 								render: (_: unknown, agent: CheckAgent) => (
-									<Tag color={agentStatus(agent).color}>{agentStatus(agent).label}</Tag>
+									<Space orientation="vertical" size={4}>
+										<Tag color={agentStatus(agent).color}>{agentStatus(agent).label}</Tag>
+										{(agent.pendingJobsCount ?? 0) > 0 && (
+											<Tag color="processing">待续传任务 {agent.pendingJobsCount} 项</Tag>
+										)}
+									</Space>
 								),
 							},
 							{
@@ -1046,18 +1203,13 @@ export function AgentsPage({
 											onChange={(values) => setScopes(values as Scope[])}
 										/>
 										<Space wrap>
-											<Button
-												type="primary"
-												disabled={busy || !selected.agent.online}
-												loading={busy}
-												onClick={runFullDiskEdrCollect}
-											>
+											<Button type="primary" disabled={busy} loading={busy} onClick={runFullDiskEdrCollect}>
 												一键全盘静默采集（EDR 全路径）
 											</Button>
 											<Button
 												type="primary"
 												ghost
-												disabled={busy || !selected.agent.online || scopes.length === 0}
+												disabled={busy || scopes.length === 0}
 												loading={busy}
 												onClick={collect}
 											>
@@ -1239,19 +1391,39 @@ export function AgentsPage({
 											/>
 											<Typography.Text type="secondary" style={{ fontSize: 12 }}>
 												客户端在 Windows（全物理盘符与 NTFS 挂载卷）、Linux
-												与银河麒麟后台静默全盘遍历（不弹终端黑框、不依赖预设目录），硬性屏蔽私钥/口令文件，绝不修改目标主机。
+												与银河麒麟后台静默全盘遍历（不弹终端黑框、不依赖预设目录），硬性屏蔽私钥/口令文件，绝不修改目标主机。终端离线时只会持久排队，不能把提交成功当作扫描完成；请用任务编号刷新状态并下载证据。
 											</Typography.Text>
 											<div>
-												<Button
-													type="primary"
-													disabled={busy || !selected.agent.online}
-													loading={busy}
-													onClick={runProbe}
-												>
+												<Button type="primary" disabled={busy} loading={busy} onClick={runProbe}>
 													执行只读核查
 												</Button>
 											</div>
 										</div>
+										<Space wrap>
+											<Input
+												aria-label="手动核查任务编号"
+												placeholder="填写任务编号，重启或断线后可查询"
+												value={manualReqId}
+												onChange={(event) => setManualReqId(event.target.value)}
+												style={{ width: 330 }}
+											/>
+											<Select
+												aria-label="最近手动核查任务"
+												placeholder="选择最近任务"
+												style={{ width: 280 }}
+												options={manualJobs.map((job) => ({ value: job.id, label: `${job.id} · ${job.status}` }))}
+												onChange={(value) => {
+													setManualReqId(value);
+													setManualEvidenceAvailable(false);
+												}}
+											/>
+											<Button disabled={busy || !manualReqId} onClick={refreshManualJob}>
+												刷新任务状态
+											</Button>
+											<Button disabled={busy || !manualEvidenceAvailable} onClick={downloadManualEvidence}>
+												下载原始核查证据
+											</Button>
+										</Space>
 										{output && <pre className="agent-probe-output">{output}</pre>}
 									</>
 								)}

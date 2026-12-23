@@ -229,6 +229,51 @@ describe("bounded notice parsing and extraction", () => {
 			db.close();
 		}
 	});
+	it("never treats a valid package command as proof of a running Tomcat version", async () => {
+		const db = openDatabase(":memory:");
+		try {
+			const baseItem = { ...extraction.checklistItems[0], suggestedProbeKey: "readonly_command" };
+			const parsed = { format: "txt" as const, text: "inspect", markdown: "inspect", tables: [], warnings: [] };
+			const approved = await extractNotice(parsed, {
+				db,
+				llm: {
+					complete: async (_role, schema) =>
+						schema.parse({
+							...extraction,
+							checklistItems: [
+								{ ...baseItem, suggestedProbeParams: { commandId: "package_version", subject: "tomcat" } },
+							],
+						}),
+				},
+			});
+			expect(approved.checklistItems[0]).toMatchObject({
+				suggestedProbeKey: "software_inventory_search",
+				suggestedProbeParams: { query: "tomcat" },
+			});
+			const rejected = await extractNotice(parsed, {
+				db,
+				llm: {
+					complete: async (_role, schema) =>
+						schema.parse({
+							...extraction,
+							checklistItems: [
+								{
+									...baseItem,
+									suggestedProbeParams: { commandId: "package_version", subject: "tomcat", command: "cmd /c whoami" },
+								},
+							],
+						}),
+				},
+			});
+			expect(rejected.checklistItems[0]?.suggestedProbeKey).not.toBe("readonly_command");
+			expect(rejected.checklistItems[0]).toMatchObject({
+				suggestedProbeKey: "software_inventory_search",
+				suggestedProbeParams: { query: "tomcat" },
+			});
+		} finally {
+			db.close();
+		}
+	});
 
 	it("creates distinct AI rules for unrelated items in the same category while updating matched rules", async () => {
 		const db = openDatabase(":memory:");

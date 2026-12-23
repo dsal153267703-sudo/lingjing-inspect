@@ -13,6 +13,12 @@ import {
 import { collectAllPages } from "../lib/pagination.js";
 import { isPlainObject } from "../lib/text-sanitize.js";
 import {
+	type AgentJob,
+	type AgentJobStore,
+	type AgentJobTombstone,
+	MAX_QUARANTINE_RESULT_BYTES,
+} from "./agent-job-store.js";
+import {
 	AGENT_MAX_GLOBAL_STREAM_BYTES,
 	AGENT_MAX_PROBE_STREAM_BYTES,
 	AGENT_MAX_SBOM_STREAM_BYTES,
@@ -35,9 +41,9 @@ const HANDSHAKE_MS = 10_000;
 const HOST_SHUTDOWN_GRACE_MS = 5 * 60_000;
 const HOST_SHUTDOWN_EVIDENCE_WAIT_MS = 3_000;
 const APPROVED_EXIT_GRACE_MS = 15_000;
-const DEFAULT_REQUEST_MS = 30_000;
-const DEFAULT_SBOM_REQUEST_MS = 120_000;
-const DEFAULT_FULL_DISK_PROBE_MS = 90_000;
+export const DEFAULT_REQUEST_MS = 30_000;
+export const DEFAULT_SBOM_REQUEST_MS = 120_000;
+export const DEFAULT_FULL_DISK_PROBE_MS = 90_000;
 const DEFAULT_MAX_TOTAL_SOCKETS = 512;
 const DEFAULT_MAX_SOCKETS_PER_TOKEN = 32;
 const DEFAULT_MAX_PENDING_HANDSHAKES = 64;
@@ -67,12 +73,31 @@ type ExitVerify = Extract<AgentUpFrame, { t: "exit_verify" }>;
 type AgentAlert = Extract<AgentUpFrame, { t: "guard_alert" | "abnormal_exit_attempt" }>;
 type AuditBatch = Extract<AgentUpFrame, { t: "audit_batch" }>;
 
+export interface AgentJobContext {
+	reqId?: string;
+	campaignId?: string | null;
+	systemId?: string | null;
+	dispatchId?: string | null;
+	checklistItemId?: string | null;
+	remediationTaskId?: string | null;
+	requestedBy?: string;
+	durable?: boolean;
+	manualRequest?: boolean;
+}
+
 export interface AgentGatewayOptions {
 	store: AgentStore;
+	jobStore?: AgentJobStore;
 	verifyExit?: (agentId: string, frame: ExitVerify) => AgentDownFrame | Promise<AgentDownFrame>;
 	onAudit?: (event: AgentAuditEvent) => void | Promise<void>;
 	onPresenceChange?: (agent: CheckAgent) => void;
 	onError?: (error: Error) => void;
+	/** Re-check RBAC and asset bindings before committing a replayed result or dispatching a queued job on reconnect. */
+	authorizeJobReplay?: (job: AgentJob) => boolean;
+	/** Invoked when a disconnected/reconnected durable job finishes asynchronously without an active HTTP caller. */
+	onDurableJobResult?: (job: AgentJob, result: AgentRequestResult & { sha256: string }) => Promise<void> | void;
+	/** Delay after reconnect before server re-dispatches still-pending durable jobs (lets Agent outbox flush first). */
+	replayDispatchDelayMs?: number;
 	offlineExitEnabled?: boolean;
 	maxTotalSockets?: number;
 	maxSocketsPerToken?: number;
@@ -129,6 +154,9 @@ interface RequestState {
 	kind: "sbom" | "probe";
 	totalBytes?: number;
 	done: boolean;
+	replayedJobId?: string;
+	replayedTombstoneId?: string;
+	duplicateCompleted?: boolean;
 }
 interface PendingShutdown {
 	session: Session;
@@ -214,11 +242,15 @@ export class AgentGateway {
 	readonly #pending = new PendingRequests<AgentRequestResult>();
 	readonly #streams: StreamAssembler;
 	readonly #requests = new Map<string, RequestState>();
+	readonly #committingJobAgents = new Set<string>();
+	readonly #committingJobReqIds = new Set<string>();
+	readonly #replayTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	readonly #usedHelloNonces = new Map<string, number>();
 	readonly #tokenHandshakeWindows = new Map<string, number[]>();
 	readonly #agentHandshakeWindows = new Map<string, number[]>();
 	readonly #abnormalAuditWindows = new Map<string, number[]>();
 	readonly #timer: ReturnType<typeof setInterval>;
+	readonly #replayDispatchDelayMs: number;
 	readonly #maxTotalSockets: number;
 	readonly #maxSocketsPerToken: number;
 	readonly #maxPendingHandshakes: number;
@@ -245,6 +277,7 @@ export class AgentGateway {
 		this.#maxAbnormalAuditsPer5Min = options.maxAbnormalAuditsPer5Min ?? DEFAULT_MAX_ABNORMAL_AUDITS_PER_5MIN;
 		this.#maxQueuedBytesPerSocket = options.maxQueuedBytesPerSocket ?? DEFAULT_MAX_QUEUED_BYTES_PER_SOCKET;
 		this.#maxQueuedBytesTotal = options.maxQueuedBytesTotal ?? DEFAULT_MAX_QUEUED_BYTES_TOTAL;
+		this.#replayDispatchDelayMs = Math.min(Math.max(options.replayDispatchDelayMs ?? 1200, 0), 30_000);
 		if (
 			!Number.isSafeInteger(this.#maxQueuedBytesPerSocket) ||
 			this.#maxQueuedBytesPerSocket < 1 ||
@@ -736,6 +769,9 @@ export class AgentGateway {
 		if (!this.#send(session, welcome)) throw new Error("Unable to send welcome");
 		store.touchToken(session.token.id);
 		this.#presence(updated);
+		if (this.#options.jobStore) {
+			this.#scheduleNextQueuedJob(agent.id, this.#replayDispatchDelayMs);
+		}
 	}
 
 	async #auditBatch(session: Session, batch: AuditBatch): Promise<void> {
@@ -919,6 +955,16 @@ export class AgentGateway {
 	async #frame(session: Session, frame: Exclude<AgentUpFrame, Hello>): Promise<void> {
 		const agentId = session.agentId;
 		if (!agentId) return;
+		// A replacement WS may replay the same Outbox item while the former
+		// connection's async business callback is still committing. Never run
+		// two callbacks for one reqId or ACK the second copy prematurely.
+		if (
+			(frame.t === "sbom_report" || frame.t === "data" || frame.t === "result") &&
+			this.#committingJobReqIds.has(frame.reqId)
+		) {
+			this.#streams.discard(frame.reqId);
+			return;
+		}
 		const now = Date.now();
 		switch (frame.t) {
 			case "hb": {
@@ -939,20 +985,27 @@ export class AgentGateway {
 				return;
 			}
 			case "sbom_report": {
-				const request = this.#requests.get(frame.reqId);
+				let request = this.#requests.get(frame.reqId);
+				if (!request) {
+					request = this.#attachDurableReplayRequest(agentId, frame.reqId, "sbom");
+				}
 				if (
 					!request ||
 					request.agentId !== agentId ||
 					request.kind !== "sbom" ||
 					request.totalBytes !== undefined ||
-					frame.totalBytes > AGENT_MAX_SBOM_STREAM_BYTES
+					frame.totalBytes > AGENT_MAX_SBOM_STREAM_BYTES ||
+					(request.replayedTombstoneId !== undefined && frame.totalBytes > MAX_QUARANTINE_RESULT_BYTES)
 				)
 					throw new Error("Unexpected or oversized SBOM report");
 				request.totalBytes = frame.totalBytes;
 				return;
 			}
 			case "data": {
-				const request = this.#requests.get(frame.reqId);
+				let request = this.#requests.get(frame.reqId);
+				if (!request) {
+					request = this.#attachDurableReplayRequest(agentId, frame.reqId, "probe");
+				}
 				if (
 					!request ||
 					request.agentId !== agentId ||
@@ -961,21 +1014,246 @@ export class AgentGateway {
 				)
 					throw new Error("Unexpected agent data");
 				const limitBytes =
-					request.kind === "probe"
-						? AGENT_MAX_PROBE_STREAM_BYTES
-						: Math.max(1, Math.min(request.totalBytes ?? AGENT_MAX_SBOM_STREAM_BYTES, AGENT_MAX_SBOM_STREAM_BYTES));
-				const pushed = this.#streams.push(frame.reqId, frame.seq, frame.b64, { limitBytes });
+					request.replayedTombstoneId !== undefined
+						? MAX_QUARANTINE_RESULT_BYTES
+						: request.kind === "probe"
+							? AGENT_MAX_PROBE_STREAM_BYTES
+							: Math.max(1, Math.min(request.totalBytes ?? AGENT_MAX_SBOM_STREAM_BYTES, AGENT_MAX_SBOM_STREAM_BYTES));
+				const pushed = this.#streams.push(frame.reqId, frame.seq, frame.b64, {
+					limitBytes,
+					buffer: !request.duplicateCompleted,
+				});
 				if (!pushed.ok) throw new Error(pushed.error);
 				request.done = frame.done;
 				return;
 			}
 			case "result": {
-				const request = this.#requests.get(frame.reqId);
+				let request = this.#requests.get(frame.reqId);
+				if (!request) {
+					const replayKind = frame.jobKind ?? "probe";
+					request = this.#attachDurableReplayRequest(agentId, frame.reqId, replayKind);
+				}
 				if (!request || request.agentId !== agentId) throw new Error("Unexpected agent result");
 				this.#requests.delete(frame.reqId);
+				// A received result has no network timeout while its business receipt is committing.
+				const receivedPending = this.#pending.settle(frame.reqId);
+				const resolveReceived = (value: AgentRequestResult): void => receivedPending?.resolve(value);
+				const jobStore = this.#options.jobStore;
+				const trackedJob = jobStore?.get(frame.reqId);
+				const ownsTrackedJob = Boolean(trackedJob && trackedJob.agent_id === agentId);
+				const tombstone = request.replayedTombstoneId ? jobStore?.getTombstone(frame.reqId) : undefined;
+				const ownsTombstone = Boolean(tombstone && tombstone.agent_id === agentId);
+				const shouldAck = frame.sha256 !== undefined || ownsTrackedJob || ownsTombstone;
+				if ((ownsTrackedJob || ownsTombstone) && frame.ok && frame.sha256 === undefined) {
+					this.#streams.discard(frame.reqId);
+					this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+					resolveReceived({ ok: false, error: "Durable successful result requires SHA-256" });
+					throw new Error("Durable successful result requires SHA-256");
+				}
+				if (
+					ownsTrackedJob &&
+					trackedJob &&
+					createHash("sha256").update(trackedJob.payload_json, "utf8").digest("hex") !== trackedJob.payload_sha256
+				) {
+					this.#streams.discard(frame.reqId);
+					this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+					resolveReceived({ ok: false, error: "Durable job payload changed after enqueue" });
+					throw new Error("Durable job payload changed after enqueue");
+				}
+				if (request.replayedTombstoneId && !ownsTombstone) {
+					this.#streams.discard(frame.reqId);
+					resolveReceived({ ok: false, error: "Durable tombstone is no longer available" });
+					throw new Error("Durable tombstone is no longer available");
+				}
+				if (ownsTombstone && tombstone && tombstone.capture_state !== "awaiting_result") {
+					this.#streams.discard(frame.reqId);
+					const sameSuccess =
+						tombstone.capture_state === "quarantined_success" && frame.ok && frame.sha256 === tombstone.result_sha256;
+					const sameFailure =
+						tombstone.capture_state === "quarantined_failure" &&
+						!frame.ok &&
+						frame.error?.slice(0, 1024) === tombstone.result_error;
+					if (!sameSuccess && !sameFailure) {
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+						resolveReceived({ ok: false, error: "Conflicting quarantined result replay" });
+						return;
+					}
+					if (!jobStore?.tombstoneEvidenceVerified(frame.reqId)) {
+						resolveReceived({ ok: false, error: "Quarantined evidence failed integrity check; outbox retained" });
+						return;
+					}
+					try {
+						this.#recordTombstoneAudit(tombstone);
+					} catch (auditError) {
+						this.#report(auditError);
+						resolveReceived({ ok: false, error: "Agent quarantine audit failed; outbox evidence retained" });
+						return;
+					}
+					this.#send(session, {
+						t: "job_ack",
+						reqId: frame.reqId,
+						sha256: tombstone.result_sha256,
+						status: "duplicate",
+					});
+					resolveReceived({ ok: false, error: "Previously quarantined Agent result acknowledged" });
+					return;
+				}
+
+				if (request.duplicateCompleted && trackedJob && ownsTrackedJob) {
+					this.#streams.discard(frame.reqId);
+					const manualOutput = trackedJob.manual_request === 1 ? jobStore?.getManualOutput(frame.reqId) : undefined;
+					if (
+						trackedJob.manual_request === 1 &&
+						(!manualOutput ||
+							!jobStore?.manualEvidenceVerified(frame.reqId) ||
+							manualOutput.agent_id !== agentId ||
+							manualOutput.payload_sha256 !== trackedJob.payload_sha256 ||
+							manualOutput.result_sha256 !== trackedJob.result_sha256)
+					) {
+						resolveReceived({ ok: false, error: "Manual Agent output receipt missing; outbox evidence retained" });
+						return;
+					}
+					const sameCompletedResult =
+						trackedJob.status === "completed" &&
+						trackedJob.business_committed_at > 0 &&
+						frame.ok &&
+						frame.sha256 !== undefined &&
+						frame.sha256 === trackedJob.result_sha256;
+					const sameFailedResult =
+						trackedJob.status === "failed" &&
+						trackedJob.business_committed_at > 0 &&
+						!frame.ok &&
+						frame.error?.slice(0, 1024) === trackedJob.error_message &&
+						trackedJob.result_sha256 === "";
+					if (!sameCompletedResult && !sameFailedResult) {
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+						resolveReceived({ ok: false, error: "Conflicting result on duplicate job replay" });
+						throw new Error("Conflicting result on duplicate job replay");
+					}
+					this.#send(session, {
+						t: "job_ack",
+						reqId: frame.reqId,
+						sha256: trackedJob.result_sha256,
+						status: "duplicate",
+					});
+					resolveReceived({ ok: false, error: "Previously completed job acknowledged" });
+					return;
+				}
+				if (ownsTrackedJob && trackedJob?.status === "cancelled_revoked") {
+					this.#streams.discard(frame.reqId);
+					this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+					resolveReceived({ ok: false, error: "Job authorization revoked" });
+					return;
+				}
 				if (!frame.ok) {
 					this.#streams.discard(frame.reqId);
-					this.#pending.fail(frame.reqId, { ok: false, error: frame.error ?? "Agent request failed" });
+					const errText = frame.error ?? "Agent request failed";
+					if (ownsTombstone && jobStore) {
+						try {
+							const receipt = jobStore.captureTombstoneResult({
+								id: frame.reqId,
+								agentId,
+								result: { ok: false, error: errText },
+							});
+							this.#recordTombstoneAudit(receipt.row);
+							this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: receipt.status });
+							resolveReceived({ ok: false, error: "Agent failure quarantined; business target was deleted" });
+						} catch (captureError) {
+							this.#report(captureError);
+							resolveReceived({ ok: false, error: "Agent failure quarantine failed; outbox evidence retained" });
+						}
+						this.#scheduleNextQueuedJob(agentId, 50);
+						return;
+					}
+					if (ownsTrackedJob && trackedJob && jobStore) {
+						if (
+							!this.#options.onDurableJobResult &&
+							(trackedJob.manual_request === 1 ||
+								trackedJob.campaign_id ||
+								trackedJob.system_id ||
+								trackedJob.dispatch_id ||
+								trackedJob.checklist_item_id ||
+								trackedJob.remediation_task_id)
+						) {
+							jobStore.requeue(trackedJob.id, "Manager business result handler unavailable");
+							resolveReceived({ ok: false, error: "Manager business result handler unavailable" });
+							this.#scheduleNextQueuedJob(agentId, 2000);
+							return;
+						}
+						if (
+							trackedJob.business_committed_at === 0 &&
+							trackedJob.completed_at !== null &&
+							trackedJob.result_sha256 === "" &&
+							trackedJob.error_message &&
+							trackedJob.error_message !== errText.slice(0, 1024)
+						) {
+							this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+							resolveReceived({ ok: false, error: "Old unproven failed result changed during replay" });
+							throw new Error("Old unproven failed result changed during replay");
+						}
+						if (this.#options.authorizeJobReplay && !this.#options.authorizeJobReplay(trackedJob)) {
+							jobStore.markRevoked(trackedJob.id, "Authorization revoked before result commit");
+							this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+							resolveReceived({ ok: false, error: "Job authorization revoked" });
+							this.#scheduleNextQueuedJob(agentId, 50);
+							return;
+						}
+						this.#committingJobAgents.add(agentId);
+						this.#committingJobReqIds.add(frame.reqId);
+						try {
+							await this.#options.onDurableJobResult?.(trackedJob, { ok: false, error: errText, sha256: "" });
+							if (trackedJob.manual_request === 1) {
+								const saved = jobStore.getManualOutput(trackedJob.id);
+								if (
+									!saved ||
+									saved.agent_id !== agentId ||
+									saved.outcome !== "failure" ||
+									saved.result_error !== errText.slice(0, 1024)
+								)
+									throw new Error("Manual Agent failure output was not persisted");
+							}
+							const marked = jobStore.markFailed(trackedJob.id, errText, true);
+							if (marked?.status !== "failed" || marked.business_committed_at === 0)
+								throw new Error("Durable failed-result marker was not committed");
+						} catch (callbackErr) {
+							this.#report(callbackErr);
+							// A campaign/system may be deleted while the async business
+							// callback is running. Its FK cascade retires the reqId, so
+							// requeue would do nothing and leave the Agent outbox stuck.
+							// Preserve the exact failed response first; ACK only after its
+							// independent quarantine receipt and audit are durable.
+							const retired = jobStore.getTombstone(trackedJob.id);
+							if (retired?.agent_id === agentId) {
+								try {
+									const receipt = jobStore.captureTombstoneResult({
+										id: frame.reqId,
+										agentId,
+										result: { ok: false, error: errText },
+									});
+									this.#recordTombstoneAudit(receipt.row);
+									this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: receipt.status });
+									resolveReceived({ ok: false, error: "Agent failure quarantined after business target deletion" });
+								} catch (archiveError) {
+									this.#report(archiveError);
+									resolveReceived({ ok: false, error: "Agent failure quarantine failed; outbox evidence retained" });
+								}
+								this.#scheduleNextQueuedJob(agentId, 50);
+								return;
+							}
+							jobStore.requeue(trackedJob.id, "Manager result commit failed");
+							resolveReceived({ ok: false, error: "Manager result commit failed; job remains queued" });
+							this.#scheduleNextQueuedJob(agentId, 2000);
+							return;
+						} finally {
+							this.#committingJobAgents.delete(agentId);
+							this.#committingJobReqIds.delete(frame.reqId);
+						}
+					}
+					if (shouldAck) {
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "accepted" });
+					}
+					resolveReceived({ ok: false, error: errText });
+					if (jobStore) this.#scheduleNextQueuedJob(agentId, 50);
 					return;
 				}
 				const maxAllowed = request.kind === "probe" ? AGENT_MAX_PROBE_STREAM_BYTES : AGENT_MAX_SBOM_STREAM_BYTES;
@@ -987,10 +1265,137 @@ export class AgentGateway {
 					(request.kind === "sbom" && bytes !== request.totalBytes)
 				) {
 					this.#streams.discard(frame.reqId);
+					if (shouldAck) {
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+					}
+					resolveReceived({ ok: false, error: "Incomplete agent stream" });
 					throw new Error("Incomplete agent stream");
 				}
-				const data = this.#streams.take(frame.reqId);
-				this.#pending.fail(frame.reqId, { ok: true, data: data ?? Buffer.alloc(0) });
+				const data = this.#streams.take(frame.reqId) ?? Buffer.alloc(0);
+				const actualSha256 = createHash("sha256").update(data).digest("hex");
+				if (frame.sha256 !== undefined && frame.sha256 !== actualSha256) {
+					if (shouldAck) {
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+					}
+					resolveReceived({ ok: false, error: "Agent payload SHA-256 mismatch" });
+					throw new Error("Agent payload SHA-256 mismatch");
+				}
+				if (ownsTombstone && jobStore) {
+					try {
+						const receipt = jobStore.captureTombstoneResult({
+							id: frame.reqId,
+							agentId,
+							result: { ok: true, data, sha256: actualSha256 },
+						});
+						this.#recordTombstoneAudit(receipt.row);
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: actualSha256, status: receipt.status });
+						resolveReceived({ ok: false, error: "Agent result quarantined; business target was deleted" });
+					} catch (captureError) {
+						this.#report(captureError);
+						resolveReceived({ ok: false, error: "Agent result quarantine failed; outbox evidence retained" });
+					}
+					this.#scheduleNextQueuedJob(agentId, 50);
+					return;
+				}
+				if (ownsTrackedJob && trackedJob && jobStore) {
+					if (
+						!this.#options.onDurableJobResult &&
+						(trackedJob.manual_request === 1 ||
+							trackedJob.campaign_id ||
+							trackedJob.system_id ||
+							trackedJob.dispatch_id ||
+							trackedJob.checklist_item_id ||
+							trackedJob.remediation_task_id)
+					) {
+						jobStore.requeue(trackedJob.id, "Manager business result handler unavailable");
+						resolveReceived({ ok: false, error: "Manager business result handler unavailable" });
+						this.#scheduleNextQueuedJob(agentId, 2000);
+						return;
+					}
+					if (
+						trackedJob.business_committed_at === 0 &&
+						trackedJob.completed_at !== null &&
+						trackedJob.result_sha256 &&
+						trackedJob.result_sha256 !== actualSha256
+					) {
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+						resolveReceived({ ok: false, error: "Old unproven payload SHA-256 changed during replay" });
+						throw new Error("Old unproven payload SHA-256 changed during replay");
+					}
+					if (this.#options.authorizeJobReplay && !this.#options.authorizeJobReplay(trackedJob)) {
+						jobStore.markRevoked(trackedJob.id, "Authorization revoked before result commit");
+						this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: "", status: "rejected" });
+						resolveReceived({ ok: false, error: "Job authorization revoked" });
+						this.#scheduleNextQueuedJob(agentId, 50);
+						return;
+					}
+					this.#committingJobAgents.add(agentId);
+					this.#committingJobReqIds.add(frame.reqId);
+					try {
+						await this.#options.onDurableJobResult?.(trackedJob, {
+							ok: true,
+							data,
+							sha256: actualSha256,
+						});
+						if (trackedJob.manual_request === 1) {
+							const saved = jobStore.getManualOutput(trackedJob.id);
+							if (
+								!saved ||
+								saved.agent_id !== agentId ||
+								saved.outcome !== "success" ||
+								saved.result_sha256 !== actualSha256 ||
+								saved.result_bytes !== data.length
+							)
+								throw new Error("Manual Agent result output was not persisted");
+						}
+						const summaryJson =
+							trackedJob.job_type === "readonly_probe" ? data.toString("utf8").slice(0, 64 * 1024) : null;
+						const marked = jobStore.markCompleted(trackedJob.id, actualSha256, summaryJson);
+						if (
+							marked?.status !== "completed" ||
+							marked.business_committed_at === 0 ||
+							marked.result_sha256 !== actualSha256
+						)
+							throw new Error("Durable successful-result marker was not committed");
+					} catch (callbackErr) {
+						this.#report(callbackErr);
+						const retired = jobStore.getTombstone(trackedJob.id);
+						if (retired?.agent_id === agentId) {
+							try {
+								const receipt = jobStore.captureTombstoneResult({
+									id: frame.reqId,
+									agentId,
+									result: { ok: true, data, sha256: actualSha256 },
+								});
+								this.#recordTombstoneAudit(receipt.row);
+								this.#send(session, {
+									t: "job_ack",
+									reqId: frame.reqId,
+									sha256: actualSha256,
+									status: receipt.status,
+								});
+								resolveReceived({ ok: false, error: "Agent result quarantined after business target deletion" });
+							} catch (archiveError) {
+								this.#report(archiveError);
+								resolveReceived({ ok: false, error: "Agent result quarantine failed; outbox evidence retained" });
+							}
+							this.#scheduleNextQueuedJob(agentId, 50);
+							return;
+						}
+						jobStore.requeue(trackedJob.id, "Manager result commit failed");
+						resolveReceived({ ok: false, error: "Manager result commit failed; job remains queued" });
+						this.#scheduleNextQueuedJob(agentId, 2000);
+						return;
+					} finally {
+						this.#committingJobAgents.delete(agentId);
+						this.#committingJobReqIds.delete(frame.reqId);
+					}
+				}
+				if (shouldAck) {
+					this.#send(session, { t: "job_ack", reqId: frame.reqId, sha256: actualSha256, status: "accepted" });
+				}
+				resolveReceived({ ok: true, data });
+				if (jobStore) this.#scheduleNextQueuedJob(agentId, 50);
 				return;
 			}
 			case "exit_verify": {
@@ -1196,6 +1601,41 @@ export class AgentGateway {
 		} catch (error) {
 			this.#report(error);
 		}
+	}
+	#recordTombstoneAudit(row: AgentJobTombstone): void {
+		const auditId = `agent-job-quarantine:${row.id}`;
+		const detailJson = JSON.stringify({
+			reqId: row.id,
+			cause: row.cause,
+			captureState: row.capture_state,
+			resultSha256: row.result_sha256,
+			resultBytes: row.result_bytes,
+			originalBusinessCommitted: row.prior_business_committed_at > 0,
+			quarantineBusinessCommitted: false,
+			operatorAction: "Review /api/agent-job-quarantine; original business target was deleted",
+		});
+		const prior = this.#options.store.getAudit(auditId);
+		if (prior) {
+			if (
+				prior.agentId !== row.agent_id ||
+				prior.eventType !== "agent_job_result_quarantined" ||
+				prior.severity !== "high" ||
+				prior.detailJson !== detailJson
+			)
+				throw new Error("Conflicting Agent quarantine audit identity");
+			return;
+		}
+		const agent = this.#options.store.getAgent(row.agent_id);
+		const saved = this.#options.store.appendAudit({
+			id: auditId,
+			agentId: row.agent_id,
+			hostname: agent?.hostname ?? row.agent_id,
+			eventType: "agent_job_result_quarantined",
+			severity: "high",
+			detailJson,
+			occurredAt: row.captured_at || Date.now(),
+		});
+		this.#notifyAudit(saved);
 	}
 
 	#send(session: Session, frame: AgentDownFrame, onFailure?: () => void): boolean {
@@ -1505,10 +1945,206 @@ export class AgentGateway {
 		}
 	}
 
+	#attachDurableReplayRequest(agentId: string, reqId: string, hintKind: "sbom" | "probe"): RequestState | undefined {
+		const jobStore = this.#options.jobStore;
+		if (!jobStore) return undefined;
+		let job = jobStore.get(reqId);
+		if (!job) {
+			const tombstone = jobStore.getTombstone(reqId);
+			if (!tombstone || tombstone.agent_id !== agentId) return undefined;
+			const kind: "sbom" | "probe" = tombstone.job_type === "sbom_collect" ? "sbom" : "probe";
+			if (hintKind === "sbom" && kind !== "sbom") return undefined;
+			const state: RequestState = {
+				agentId,
+				kind,
+				done: false,
+				replayedTombstoneId: reqId,
+				duplicateCompleted: tombstone.capture_state !== "awaiting_result",
+			};
+			this.#requests.set(reqId, state);
+			return state;
+		}
+		if (job.agent_id !== agentId) return undefined;
+		const kind: "sbom" | "probe" = job.job_type === "sbom_collect" ? "sbom" : "probe";
+		if (
+			(job.status === "completed" || job.status === "failed") &&
+			job.business_committed_at === 0 &&
+			job.failure_kind === ""
+		) {
+			// Pre-upgrade terminal status is not proof that its business result was
+			// committed. Reopen only when the Agent still holds the original result.
+			job = jobStore.reopenUnprovenResult(job.id);
+			if (!job) return undefined;
+		}
+		if (
+			(job.status === "completed" || (job.status === "failed" && job.failure_kind !== "retry_exhausted")) &&
+			job.business_committed_at > 0
+		) {
+			const state: RequestState = {
+				agentId,
+				kind,
+				done: false,
+				replayedJobId: job.id,
+				duplicateCompleted: true,
+			};
+			this.#requests.set(reqId, state);
+			return state;
+		}
+		if (job.status === "cancelled_revoked") {
+			const state: RequestState = {
+				agentId,
+				kind,
+				done: false,
+				replayedJobId: job.id,
+			};
+			this.#requests.set(reqId, state);
+			return state;
+		}
+		if (
+			job.status === "queued" ||
+			job.status === "dispatched" ||
+			(job.status === "failed" && job.failure_kind === "retry_exhausted")
+		) {
+			if (hintKind === "sbom" && kind !== "sbom") return undefined;
+			const state: RequestState = {
+				agentId,
+				kind,
+				done: false,
+				replayedJobId: job.id,
+			};
+			this.#requests.set(reqId, state);
+			return state;
+		}
+		return undefined;
+	}
+
+	#scheduleNextQueuedJob(agentId: string, delayMs: number): void {
+		if (this.#disposed || !this.#options.jobStore) return;
+		const existing = this.#replayTimers.get(agentId);
+		if (existing) clearTimeout(existing);
+		const timer = setTimeout(() => {
+			this.#replayTimers.delete(agentId);
+			this.#dispatchNextQueuedJob(agentId);
+		}, delayMs);
+		timer.unref();
+		this.#replayTimers.set(agentId, timer);
+	}
+
+	#dispatchNextQueuedJob(agentId: string): void {
+		const jobStore = this.#options.jobStore;
+		if (this.#disposed || !jobStore) return;
+		const session = this.#sessions.get(agentId);
+		if (!session || session.offlineMarked || session.socket.readyState !== WebSocket.OPEN) return;
+		if (
+			this.#committingJobAgents.has(agentId) ||
+			[...this.#requests.values()].some((request) => request.agentId === agentId)
+		)
+			return;
+		const pending = jobStore.listPendingForAgent(agentId, 20);
+		for (const job of pending) {
+			if (this.#options.authorizeJobReplay && !this.#options.authorizeJobReplay(job)) {
+				jobStore.markRevoked(job.id, "Authorization revoked before reconnect dispatch");
+				continue;
+			}
+			if (createHash("sha256").update(job.payload_json, "utf8").digest("hex") !== job.payload_sha256) {
+				jobStore.markFailed(job.id, "Corrupted durable job payload digest");
+				continue;
+			}
+			let parsedPayload: Record<string, unknown>;
+			try {
+				const parsed: unknown = JSON.parse(job.payload_json);
+				if (!isPlainObject(parsed)) throw new Error("Invalid durable job payload");
+				parsedPayload = parsed;
+			} catch {
+				jobStore.markFailed(job.id, "Corrupted durable job payload");
+				continue;
+			}
+			let frame: AgentDownFrame;
+			let kind: "sbom" | "probe";
+			let timeoutMs: number;
+			if (job.job_type === "sbom_collect") {
+				const rawScopes = Array.isArray(parsedPayload.scopes) ? parsedPayload.scopes : [];
+				if (
+					!rawScopes.length ||
+					!rawScopes.every((s): s is AgentScope => typeof s === "string" && SCOPES.some((a) => a === s))
+				) {
+					jobStore.markFailed(job.id, "Invalid durable SBOM scopes");
+					continue;
+				}
+				kind = "sbom";
+				timeoutMs =
+					typeof parsedPayload.timeoutMs === "number" &&
+					Number.isSafeInteger(parsedPayload.timeoutMs) &&
+					parsedPayload.timeoutMs >= 1 &&
+					parsedPayload.timeoutMs <= 300_000
+						? parsedPayload.timeoutMs
+						: DEFAULT_SBOM_REQUEST_MS;
+				frame = { t: "sbom_collect", reqId: job.id, scopes: rawScopes };
+			} else {
+				const probeKey = parsedPayload.probeKey;
+				const params = parsedPayload.params;
+				if (typeof probeKey !== "string" || !PROBES.some((allowed) => allowed === probeKey) || !isPlainObject(params)) {
+					jobStore.markFailed(job.id, "Invalid durable probe specification");
+					continue;
+				}
+				kind = "probe";
+				timeoutMs =
+					typeof parsedPayload.timeoutMs === "number" &&
+					Number.isSafeInteger(parsedPayload.timeoutMs) &&
+					parsedPayload.timeoutMs >= 1 &&
+					parsedPayload.timeoutMs <= 300_000
+						? parsedPayload.timeoutMs
+						: DEFAULT_FULL_DISK_PROBE_MS;
+				frame = {
+					t: "readonly_probe",
+					reqId: job.id,
+					probeKey: probeKey as ProbeKey,
+					params: params as Extract<AgentDownFrame, { t: "readonly_probe" }>["params"],
+					timeoutMs,
+				};
+			}
+			const dispatched = jobStore.markDispatched(job.id);
+			if (dispatched?.status !== "dispatched" || dispatched.attempt_count <= job.attempt_count) continue;
+			this.#requests.set(job.id, { agentId, kind, done: false, replayedJobId: job.id });
+			this.#pending.add(job.id, agentId, {
+				timeoutMs,
+				timeoutValue: { ok: false, error: "Durable job replay timed out" },
+				resolve: () => {
+					/* async replay commits via onDurableJobResult in #frame */
+				},
+				onTimeout: () => {
+					this.#requests.delete(job.id);
+					this.#streams.discard(job.id);
+					jobStore.requeue(job.id, "Agent replay timed out");
+					this.#scheduleNextQueuedJob(agentId, 2000);
+				},
+			});
+			if (!this.#send(session, frame)) {
+				this.#requests.delete(job.id);
+				this.#streams.discard(job.id);
+				this.#pending.settle(job.id);
+				jobStore.requeue(job.id, "Agent socket send failed");
+				this.#scheduleNextQueuedJob(agentId, 50);
+			}
+			return;
+		}
+		const nextRetryAt = jobStore.nextRetryAtForAgent(agentId);
+		if (nextRetryAt !== null) this.#scheduleNextQueuedJob(agentId, Math.max(25, nextRetryAt - Date.now()));
+	}
+
 	#failRequests(agentId: string, error: string): void {
+		const timer = this.#replayTimers.get(agentId);
+		if (timer) {
+			clearTimeout(timer);
+			this.#replayTimers.delete(agentId);
+		}
 		this.#pending.failAgent(agentId, { ok: false, error });
 		for (const [reqId, request] of this.#requests) {
 			if (request.agentId !== agentId) continue;
+			// A sent durable job is not completed merely because its socket died.
+			// Requeue it before a later hello can replay it with the same reqId.
+			const trackedJob = this.#options.jobStore?.get(reqId);
+			if (trackedJob?.agent_id === agentId) this.#options.jobStore?.requeue(reqId, error);
 			this.#requests.delete(reqId);
 			this.#streams.discard(reqId);
 		}
@@ -1519,12 +2155,8 @@ export class AgentGateway {
 		frame: AgentDownFrame,
 		kind: "sbom" | "probe",
 		timeoutMs: number,
+		jobContext?: AgentJobContext,
 	): Promise<AgentRequestResult> {
-		const session = this.#sessions.get(agentId);
-		if (!session || session.offlineMarked || session.socket.readyState !== WebSocket.OPEN)
-			return Promise.resolve({ ok: false, error: "Agent is offline" });
-		if ([...this.#requests.values()].some((request) => request.agentId === agentId))
-			return Promise.resolve({ ok: false, error: "Agent is busy" });
 		if (
 			!Number.isSafeInteger(timeoutMs) ||
 			timeoutMs < 1 ||
@@ -1532,6 +2164,53 @@ export class AgentGateway {
 			(frame.t !== "sbom_collect" && frame.t !== "readonly_probe")
 		)
 			return Promise.resolve({ ok: false, error: "Invalid agent request" });
+
+		const jobStore = this.#options.jobStore;
+		const durable = Boolean(jobStore && jobContext?.durable);
+		if (durable && jobStore) {
+			const payload =
+				frame.t === "sbom_collect"
+					? { scopes: frame.scopes, timeoutMs }
+					: { probeKey: frame.probeKey, params: frame.params, timeoutMs };
+			jobStore.enqueue({
+				id: frame.reqId,
+				agentId,
+				jobType: frame.t === "sbom_collect" ? "sbom_collect" : "readonly_probe",
+				payload,
+				...(jobContext?.campaignId !== undefined ? { campaignId: jobContext.campaignId } : {}),
+				...(jobContext?.systemId !== undefined ? { systemId: jobContext.systemId } : {}),
+				...(jobContext?.dispatchId !== undefined ? { dispatchId: jobContext.dispatchId } : {}),
+				...(jobContext?.checklistItemId !== undefined ? { checklistItemId: jobContext.checklistItemId } : {}),
+				...(jobContext?.remediationTaskId !== undefined ? { remediationTaskId: jobContext.remediationTaskId } : {}),
+				...(jobContext?.requestedBy !== undefined ? { requestedBy: jobContext.requestedBy } : {}),
+				...(jobContext?.manualRequest !== undefined ? { manualRequest: jobContext.manualRequest } : {}),
+			});
+		}
+		const session = this.#sessions.get(agentId);
+		if (!session || session.offlineMarked || session.socket.readyState !== WebSocket.OPEN) {
+			return Promise.resolve({
+				ok: false,
+				error: durable ? "Agent is offline (job queued for automatic reconnect sync)" : "Agent is offline",
+			});
+		}
+		if (
+			this.#committingJobAgents.has(agentId) ||
+			[...this.#requests.values()].some((request) => request.agentId === agentId)
+		) {
+			if (durable) {
+				this.#scheduleNextQueuedJob(agentId, 200);
+				return Promise.resolve({ ok: false, error: "Agent is busy (job queued for sequential execution)" });
+			}
+			return Promise.resolve({ ok: false, error: "Agent is busy" });
+		}
+		if (durable && jobStore) {
+			const previous = jobStore.get(frame.reqId);
+			const dispatched = jobStore.markDispatched(frame.reqId);
+			if (dispatched?.status !== "dispatched" || dispatched.attempt_count <= (previous?.attempt_count ?? -1)) {
+				this.#scheduleNextQueuedJob(agentId, 50);
+				return Promise.resolve({ ok: false, error: "Agent job awaits retry window or operator action" });
+			}
+		}
 		return new Promise((resolve) => {
 			this.#requests.set(frame.reqId, { agentId, kind, done: false });
 			this.#pending.add(frame.reqId, agentId, {
@@ -1541,17 +2220,27 @@ export class AgentGateway {
 				onTimeout: () => {
 					this.#requests.delete(frame.reqId);
 					this.#streams.discard(frame.reqId);
+					if (durable && jobStore) {
+						jobStore.requeue(frame.reqId, "Agent request timed out");
+						this.#scheduleNextQueuedJob(agentId, 2000);
+					}
 				},
 			});
 			if (!this.#send(session, frame)) {
 				this.#requests.delete(frame.reqId);
 				this.#streams.discard(frame.reqId);
+				if (durable && jobStore) jobStore.requeue(frame.reqId, "Agent request could not be sent");
 				this.#pending.fail(frame.reqId, { ok: false, error: "Agent request could not be sent" });
 			}
 		});
 	}
 
-	collectSbom(agentId: string, scopes: string[], timeoutMs = DEFAULT_SBOM_REQUEST_MS): Promise<AgentRequestResult> {
+	collectSbom(
+		agentId: string,
+		scopes: string[],
+		timeoutMs = DEFAULT_SBOM_REQUEST_MS,
+		jobContext?: AgentJobContext,
+	): Promise<AgentRequestResult> {
 		if (
 			!scopes.length ||
 			scopes.length > SCOPES.length ||
@@ -1561,9 +2250,10 @@ export class AgentGateway {
 			return Promise.resolve({ ok: false, error: "Invalid SBOM scopes" });
 		return this.#request(
 			agentId,
-			{ t: "sbom_collect", reqId: randomUUID(), scopes: scopes as AgentScope[] },
+			{ t: "sbom_collect", reqId: jobContext?.reqId ?? randomUUID(), scopes: scopes as AgentScope[] },
 			"sbom",
 			timeoutMs,
+			jobContext,
 		);
 	}
 
@@ -1572,6 +2262,7 @@ export class AgentGateway {
 		probeKey: string,
 		params: Record<string, unknown>,
 		timeoutMs?: number,
+		jobContext?: AgentJobContext,
 	): Promise<AgentRequestResult> {
 		if (!PROBES.some((allowed) => allowed === probeKey))
 			return Promise.resolve({ ok: false, error: "Invalid read-only probe" });
@@ -1584,14 +2275,57 @@ export class AgentGateway {
 			agentId,
 			{
 				t: "readonly_probe",
-				reqId: randomUUID(),
+				reqId: jobContext?.reqId ?? randomUUID(),
 				probeKey: probeKey as ProbeKey,
 				params: params as Extract<AgentDownFrame, { t: "readonly_probe" }>["params"],
 				timeoutMs: effectiveTimeoutMs,
 			},
 			"probe",
 			effectiveTimeoutMs,
+			jobContext,
 		);
+	}
+
+	/** Enqueue a durable task when an Agent is offline so it automatically executes upon reconnect. */
+	enqueueOfflineJob(
+		agentId: string,
+		input:
+			| { jobType: "sbom_collect"; scopes: AgentScope[]; timeoutMs?: number }
+			| {
+					jobType: "readonly_probe";
+					probeKey: ProbeKey;
+					params: Record<string, string | number | boolean | null>;
+					timeoutMs?: number;
+			  },
+		jobContext: Omit<AgentJobContext, "durable"> = {},
+	): AgentJob | null {
+		const jobStore = this.#options.jobStore;
+		if (!jobStore) return null;
+		const payload =
+			input.jobType === "sbom_collect"
+				? { scopes: input.scopes, timeoutMs: input.timeoutMs ?? DEFAULT_SBOM_REQUEST_MS }
+				: {
+						probeKey: input.probeKey,
+						params: input.params,
+						timeoutMs: input.timeoutMs ?? DEFAULT_FULL_DISK_PROBE_MS,
+					};
+		const job = jobStore.enqueue({
+			...(jobContext.reqId ? { id: jobContext.reqId } : {}),
+			agentId,
+			jobType: input.jobType,
+			payload,
+			...(jobContext.campaignId !== undefined ? { campaignId: jobContext.campaignId } : {}),
+			...(jobContext.systemId !== undefined ? { systemId: jobContext.systemId } : {}),
+			...(jobContext.dispatchId !== undefined ? { dispatchId: jobContext.dispatchId } : {}),
+			...(jobContext.checklistItemId !== undefined ? { checklistItemId: jobContext.checklistItemId } : {}),
+			...(jobContext.remediationTaskId !== undefined ? { remediationTaskId: jobContext.remediationTaskId } : {}),
+			...(jobContext.requestedBy !== undefined ? { requestedBy: jobContext.requestedBy } : {}),
+			...(jobContext.manualRequest !== undefined ? { manualRequest: jobContext.manualRequest } : {}),
+		});
+		if (this.online(agentId)) {
+			this.#scheduleNextQueuedJob(agentId, 50);
+		}
+		return job;
 	}
 
 	sendExitGrant(agentId: string, notice: Extract<AgentDownFrame, { t: "exit_grant_notice" }>): boolean {
@@ -1618,6 +2352,8 @@ export class AgentGateway {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		clearInterval(this.#timer);
+		for (const timer of this.#replayTimers.values()) clearTimeout(timer);
+		this.#replayTimers.clear();
 		for (const session of this.#allSockets) {
 			clearTimeout(session.handshakeTimer);
 			session.socket.terminate();

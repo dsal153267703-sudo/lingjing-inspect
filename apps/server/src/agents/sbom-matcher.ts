@@ -1,11 +1,13 @@
 /** Conservative component matching: unknown version syntax never becomes a deterministic hit. */
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { ALL_SBOM_SCOPES } from "../endpoint/agent-protocol.js";
 import type { createInspectionStore, ImpactMatch } from "../inspection-store.js";
 import type { BusinessSystem, createInventoryStore, SbomComponent } from "../inventory-store.js";
 import { stripUnsafeControls as stripUnsafeTextControls } from "../lib/text-sanitize.js";
-import type { StructuredLlm } from "../llm/llm-client.js";
+import { computeScopeHash, createLlmCheckpointStore, type LlmTaskCheckpoint } from "../llm/checkpoint-store.js";
+import { isLlmTransientDisconnectError, type StructuredLlm } from "../llm/llm-client.js";
 
 type InventoryStore = ReturnType<typeof createInventoryStore>;
 type InspectionStore = ReturnType<typeof createInspectionStore>;
@@ -46,6 +48,12 @@ export interface MatchCampaignOptions {
 	componentScopedSystemIds?: ReadonlySet<string> | null;
 	semantic?: SemanticMatcher;
 	authorizeSystem?: (systemId: string) => void;
+	/** Optional SQLite handle for durable batch checkpointing & exact-unit resume on LLM disconnect. */
+	checkpointDb?: DatabaseSync;
+	checkpointActor?: string;
+	/** Pause cleanly with durable checkpoint on transient LLM outage instead of aborting completed batches (default true when checkpointDb is provided). */
+	pauseOnLlmOutage?: boolean;
+	onCheckpoint?: (checkpoint: LlmTaskCheckpoint) => void;
 }
 
 function normalize(value: string): string {
@@ -531,6 +539,16 @@ function recordMatch(
 	const prior = existing.get(systemId);
 	if (prior) {
 		if (prior.operator_decision !== "pending") return prior;
+		if (prior.match_mode === "ai_semantic" && mode === "ai_semantic") {
+			const refreshed = store.impactMatches.update(prior.id, {
+				confidence,
+				reason,
+				updated_at: Date.now(),
+			});
+			if (!refreshed) throw new Error("Impact match disappeared during semantic refresh");
+			existing.set(systemId, refreshed);
+			return refreshed;
+		}
 		const { merged, added } = mergeMatchedComponents(prior.matched_components, matchedComponents);
 		if (!added && prior.confidence >= confidence) return prior;
 		const nextConfidence = Math.max(prior.confidence, confidence);
@@ -634,7 +652,11 @@ export async function matchCampaign(options: MatchCampaignOptions): Promise<Impa
 				`SBOM/技术栈确定性命中 ${hits.length} 项`,
 				existing,
 			);
-		} else if (!existing.has(system.id)) {
+		} else if (
+			!existing.has(system.id) ||
+			(existing.get(system.id)?.match_mode === "ai_semantic" &&
+				existing.get(system.id)?.operator_decision === "pending")
+		) {
 			semanticCandidates.push({
 				id: system.id,
 				name: system.name,
@@ -651,44 +673,133 @@ export async function matchCampaign(options: MatchCampaignOptions): Promise<Impa
 			});
 		}
 	}
-	if (options.semantic)
-		for (let offset = 0; offset < semanticCandidates.length; offset += 20) {
-			const batch = semanticCandidates.slice(offset, offset + 20);
-			for (const system of batch) options.authorizeSystem?.(system.id);
-			const allowed = new Set(batch.map((system) => system.id));
-			const decisions = await options.semantic({
-				scopeDescription: options.scopeDescription.slice(0, 4096),
-				systems: batch,
+	if (options.semantic && (semanticCandidates.length > 0 || options.checkpointDb)) {
+		const checkpointStore = options.checkpointDb ? createLlmCheckpointStore(options.checkpointDb) : null;
+		const pauseOnOutage = options.pauseOnLlmOutage ?? Boolean(checkpointStore);
+		let checkpointId: string | null = null;
+		let completedKeys = new Set<string>();
+		if (checkpointStore) {
+			const scopeHash = computeScopeHash({
+				actor: options.checkpointActor ?? "",
+				// A changed notice, inventory profile, or component grant is new work.
+				// Never reuse completed IDs from an earlier model input snapshot.
+				scope: options.scopeDescription.slice(0, 4096),
+				allowed: allowedScope ? [...allowedScope].sort() : "all",
+				allowedComponents: allowedComps ? [...allowedComps].sort() : "all",
+				componentScopedSystems: compScopedSystems ? [...compScopedSystems].sort() : "none",
+				products: options.products,
+				candidates: semanticCandidates,
 			});
-			for (const system of batch) options.authorizeSystem?.(system.id);
-			if (!Array.isArray(decisions) || decisions.length > batch.length) throw new Error("AI 影响匹配输出无效");
-			const seen = new Set<string>();
-			for (const decision of decisions) {
-				if (
-					!allowed.has(decision.systemId) ||
-					seen.has(decision.systemId) ||
-					!Number.isFinite(decision.confidence) ||
-					decision.confidence < 0.4 ||
-					decision.confidence > 0.85 ||
-					!decision.reason?.trim() ||
-					decision.reason.length > 2048
-				)
-					throw new Error("AI 影响匹配输出超出候选范围");
-				seen.add(decision.systemId);
-			}
-			for (const decision of decisions) {
-				recordMatch(
-					options.inspection,
-					options.campaignId,
-					decision.systemId,
-					"ai_semantic",
-					decision.confidence,
-					[],
-					decision.reason,
-					existing,
-				);
-			}
+			const resumed = checkpointStore.beginOrResume({
+				taskKind: "campaign_match",
+				targetId: options.campaignId,
+				scopeHash,
+				totalUnits: semanticCandidates.length,
+				payload: {
+					scopeDescription: options.scopeDescription.slice(0, 512),
+					candidateCount: semanticCandidates.length,
+				},
+				createdBy: options.checkpointActor ?? "",
+			});
+			checkpointId = resumed.checkpoint.id;
+			completedKeys = resumed.completedKeys;
 		}
+		const pendingCandidates = semanticCandidates.filter((sys) => !completedKeys.has(sys.id));
+		let pausedOffline = false;
+		try {
+			for (let offset = 0; offset < pendingCandidates.length; offset += 20) {
+				const batch = pendingCandidates.slice(offset, offset + 20);
+				for (const system of batch) options.authorizeSystem?.(system.id);
+				const allowed = new Set(batch.map((system) => system.id));
+				let decisions: SemanticMatchDecision[];
+				try {
+					decisions = await options.semantic({
+						scopeDescription: options.scopeDescription.slice(0, 4096),
+						systems: batch,
+					});
+				} catch (error) {
+					if (checkpointStore && checkpointId && isLlmTransientDisconnectError(error)) {
+						const paused = checkpointStore.markPausedOffline(
+							checkpointId,
+							error,
+							completedKeys,
+							semanticCandidates.length,
+						);
+						if (paused) options.onCheckpoint?.(paused);
+						pausedOffline = true;
+						if (pauseOnOutage) break;
+					} else if (checkpointStore && checkpointId) {
+						checkpointStore.markFailed(checkpointId, error);
+					}
+					throw error;
+				}
+				for (const system of batch) options.authorizeSystem?.(system.id);
+				if (!Array.isArray(decisions) || decisions.length > batch.length) throw new Error("AI 影响匹配输出无效");
+				const seen = new Set<string>();
+				for (const decision of decisions) {
+					if (
+						!allowed.has(decision.systemId) ||
+						seen.has(decision.systemId) ||
+						!Number.isFinite(decision.confidence) ||
+						decision.confidence < 0.4 ||
+						decision.confidence > 0.85 ||
+						!decision.reason?.trim() ||
+						decision.reason.length > 2048
+					)
+						throw new Error("AI 影响匹配输出超出候选范围");
+					seen.add(decision.systemId);
+				}
+				// Match rows and the completed-unit cursor commit together. A crash
+				// between these writes must not skip an uncommitted model decision.
+				if (options.checkpointDb) options.checkpointDb.exec("SAVEPOINT llm_match_batch");
+				try {
+					for (const decision of decisions) {
+						recordMatch(
+							options.inspection,
+							options.campaignId,
+							decision.systemId,
+							"ai_semantic",
+							decision.confidence,
+							[],
+							decision.reason,
+							existing,
+						);
+					}
+					for (const system of batch) {
+						if (seen.has(system.id)) continue;
+						const prior = existing.get(system.id);
+						if (prior?.match_mode === "ai_semantic" && prior.operator_decision === "pending") {
+							if (!options.inspection.impactMatches.delete(prior.id))
+								throw new Error("Stale semantic match disappeared");
+							existing.delete(system.id);
+						}
+					}
+					if (checkpointStore && checkpointId) {
+						checkpointStore.markUnitsCompleted(
+							checkpointId,
+							batch.map((system) => system.id),
+							semanticCandidates.length,
+						);
+					}
+					if (options.checkpointDb) options.checkpointDb.exec("RELEASE SAVEPOINT llm_match_batch");
+				} catch (error) {
+					if (options.checkpointDb) {
+						options.checkpointDb.exec("ROLLBACK TO SAVEPOINT llm_match_batch");
+						options.checkpointDb.exec("RELEASE SAVEPOINT llm_match_batch");
+					}
+					throw error;
+				}
+				for (const system of batch) completedKeys.add(system.id);
+			}
+			if (!pausedOffline && checkpointStore && checkpointId) {
+				const done = checkpointStore.markCompleted(checkpointId, completedKeys, semanticCandidates.length);
+				if (done) options.onCheckpoint?.(done);
+			}
+		} catch (error) {
+			if (checkpointStore && checkpointId) checkpointStore.abandon(checkpointId, error);
+			throw error;
+		}
+	}
 	const allMatches = matches(options.inspection, options.campaignId);
 	return allowedScope ? allMatches.filter((entry) => allowedScope.has(entry.system_id)) : allMatches;
 }
@@ -925,7 +1036,7 @@ function sourceForAgent(ecosystem: string): string {
 		return `agent_${ecosystem}`;
 	if (ecosystem === "windows_uninstall") return "agent_win_reg";
 	if (ecosystem === "windows_service") return "agent_win_service";
-	if (ecosystem === "listen_port") return "agent_ports";
+	if (ecosystem === "listen_port" || ecosystem === "running_process") return "agent_ports";
 	if (ecosystem === "middleware" || ecosystem === "database" || ecosystem === "runtime") return "agent_middleware";
 	if (
 		ecosystem === "os_kernel" ||
@@ -944,7 +1055,7 @@ function sourceForAgent(ecosystem: string): string {
 		return "agent_web_framework";
 	return "agent_jar";
 }
-function sourcesForScopes(scopes: readonly string[]): Set<string> {
+export function sourcesForAgentScopes(scopes: readonly string[]): Set<string> {
 	const sources = new Set<string>();
 	for (const scope of scopes) {
 		if (scope === "os_pkg")
@@ -965,41 +1076,42 @@ export interface AgentSbomGateway {
 		agentId: string,
 		scopes: string[],
 		timeoutMs?: number,
+		jobContext?: {
+			reqId?: string;
+			campaignId?: string | null;
+			systemId?: string | null;
+			dispatchId?: string | null;
+			requestedBy?: string;
+			durable?: boolean;
+		},
 	): Promise<{ ok: true; data: Buffer } | { ok: false; error: string }>;
 }
 
-/** Collect only from an online agent already bound through system_assets. */
-export async function ingestAgentSbom(options: {
+/** Validate and idempotently ingest raw JSON SBOM payload bytes from an Agent (live or reconnect-replayed). */
+export function ingestAgentSbomPayload(options: {
 	inventory: InventoryStore;
 	systemId: string;
 	agentId: string;
-	gateway: AgentSbomGateway;
-	scopes?: string[] | undefined;
-	authorize?: () => void;
-}): Promise<SbomComponent[]> {
-	const { inventory, systemId, agentId, gateway } = options;
+	scopes: readonly string[];
+	data: Buffer;
+	/** Only these requested source families may be changed by a stale durable replay. */
+	allowedSources?: ReadonlySet<string>;
+}): SbomComponent[] {
+	const { inventory, systemId, agentId, scopes, data } = options;
 	if (!inventory.getSystem(systemId) || !allAssets(inventory, systemId).some((asset) => asset.agentId === agentId))
 		throw new Error("Agent is not bound to this business system");
-	if (!gateway.online(agentId)) throw new Error("Agent is offline");
-	const scopes = options.scopes ?? [...ALL_SBOM_SCOPES];
-	const allowed = new Set<string>(ALL_SBOM_SCOPES);
-	if (
-		scopes.length < 1 ||
-		scopes.length > ALL_SBOM_SCOPES.length ||
-		new Set(scopes).size !== scopes.length ||
-		scopes.some((scope) => !allowed.has(scope))
-	)
-		throw new Error("Invalid SBOM scopes");
-	options.authorize?.();
-	const result = await gateway.collectSbom(agentId, scopes);
-	options.authorize?.();
-	if (!result.ok) throw new Error(`Agent SBOM collection failed: ${result.error}`);
-	if (result.data.length > MAX_AGENT_SBOM_BYTES) throw new Error("Agent SBOM exceeds 32 MiB stream limit");
-	const raw: unknown = JSON.parse(result.data.toString("utf8"));
+	if (data.length > MAX_AGENT_SBOM_BYTES) throw new Error("Agent SBOM exceeds 32 MiB stream limit");
+	const raw: unknown = JSON.parse(data.toString("utf8"));
+	const requestedSources = sourcesForAgentScopes(scopes);
+	const collectedSources = options.allowedSources ?? requestedSources;
+	for (const source of collectedSources) {
+		if (!requestedSources.has(source)) throw new Error("SBOM source is outside requested scopes");
+	}
 	const dedup = new Set<string>();
 	const parsed: ParsedComponent[] = [];
 	for (const entry of agentComponents.parse(raw)) {
 		const source = sourceForAgent(entry.Ecosystem);
+		if (options.allowedSources && !collectedSources.has(source)) continue;
 		const installPath = entry.InstallPath ?? "";
 		const key = `${source}\0${entry.Ecosystem}\0${entry.Name}\0${entry.Version}\0${installPath}`;
 		if (dedup.has(key)) continue;
@@ -1016,7 +1128,6 @@ export async function ingestAgentSbom(options: {
 	}
 	return inventory.transaction(() => {
 		const current = persistComponents(inventory, systemId, parsed, agentId, true);
-		const collectedSources = sourcesForScopes(scopes);
 		const currentIds = new Set(current.map((row) => row.id));
 		for (const prior of components(inventory, systemId)) {
 			if (prior.agentId === agentId && collectedSources.has(prior.source) && !currentIds.has(prior.id))
@@ -1024,4 +1135,44 @@ export async function ingestAgentSbom(options: {
 		}
 		return current;
 	});
+}
+
+/** Collect only from an online agent already bound through system_assets. */
+export async function ingestAgentSbom(options: {
+	inventory: InventoryStore;
+	systemId: string;
+	agentId: string;
+	gateway: AgentSbomGateway;
+	scopes?: string[] | undefined;
+	authorize?: () => void;
+	jobContext?: {
+		campaignId?: string | null;
+		dispatchId?: string | null;
+		requestedBy?: string;
+		durable?: boolean;
+	};
+}): Promise<SbomComponent[]> {
+	const { inventory, systemId, agentId, gateway } = options;
+	if (!inventory.getSystem(systemId) || !allAssets(inventory, systemId).some((asset) => asset.agentId === agentId))
+		throw new Error("Agent is not bound to this business system");
+	if (!gateway.online(agentId)) throw new Error("Agent is offline");
+	const scopes = options.scopes ?? [...ALL_SBOM_SCOPES];
+	const allowed = new Set<string>(ALL_SBOM_SCOPES);
+	if (
+		scopes.length < 1 ||
+		scopes.length > ALL_SBOM_SCOPES.length ||
+		new Set(scopes).size !== scopes.length ||
+		scopes.some((scope) => !allowed.has(scope))
+	)
+		throw new Error("Invalid SBOM scopes");
+	options.authorize?.();
+	const result = await gateway.collectSbom(
+		agentId,
+		scopes,
+		undefined,
+		options.jobContext ? { ...options.jobContext, systemId } : undefined,
+	);
+	options.authorize?.();
+	if (!result.ok) throw new Error(`Agent SBOM collection failed: ${result.error}`);
+	return ingestAgentSbomPayload({ inventory, systemId, agentId, scopes, data: result.data });
 }

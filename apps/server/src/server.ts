@@ -47,6 +47,7 @@ import { BusinessHttpError, createBusinessApi } from "./business-api.js";
 import { ensureMasterKey, ensureTls, type ServerConfig } from "./config.js";
 import { openDatabase } from "./db.js";
 import { AgentGateway } from "./endpoint/agent-gateway.js";
+import { createAgentJobStore } from "./endpoint/agent-job-store.js";
 import { probeKeySchema, safeIdSchema, sbomScopesSchema } from "./endpoint/agent-protocol.js";
 import {
 	AgentAuditService,
@@ -56,6 +57,7 @@ import {
 	ImmutableAuditConflictError,
 	InvalidGuardEventError,
 	InvalidGuardSignatureError,
+	ManualRequestConflictError,
 	parseGuardBatch,
 	parseGuardEvent,
 	redactAuditEvent,
@@ -70,6 +72,7 @@ import {
 	saveImConfig,
 } from "./im/notify-webhook.js";
 import { collectAllPages } from "./lib/pagination.js";
+import { LlmCheckpointBusyError, LlmCheckpointLeaseLostError } from "./llm/checkpoint-store.js";
 import type { StructuredLlm } from "./llm/llm-client.js";
 
 type NodeServer = HttpServer | HttpsServer;
@@ -82,10 +85,12 @@ const listPage = z.object({
 	offset: z.coerce.number().int().nonnegative().optional(),
 });
 const scopes = sbomScopesSchema;
+const manualRequestId = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i);
 const probeRequest = z.strictObject({
 	probeKey: probeKeySchema,
 	params: z.record(z.string(), z.union([z.string().max(2048), z.number().finite(), z.boolean(), z.null()])),
 	timeoutMs: z.number().int().min(1).max(300_000).optional(),
+	requestId: manualRequestId.optional(),
 });
 const agentIdentity = z.strictObject({
 	agentId: id,
@@ -304,6 +309,8 @@ export function createManagerServer(
 	const db = options.database ?? openDatabase(join(config.dataDir, "sentinel.db"));
 	const ownsDb = options.database === undefined;
 	const store = createAgentStore(db, masterKey);
+	const jobStore = createAgentJobStore(db);
+	jobStore.reconcileDispatchStatuses();
 	const exitAuth = new AgentExitAuth(store);
 	const consoleWs = new WebSocketServer({ noServer: true, maxPayload: maxJsonBytes });
 	const consoleClients = new Map<WebSocket, AuthPrincipal>();
@@ -421,6 +428,12 @@ export function createManagerServer(
 		const safeReason = sanitizeAlertText(offlineInfo.offlineReason, 512);
 		const safeKiller = offlineInfo.killerApp ? sanitizeAlertText(offlineInfo.killerApp, 160) : null;
 		if (options.notify) await options.notify(redactAuditEvent(event));
+		else if (event.eventType === "agent_job_result_quarantined")
+			await sendImNotification(config.dataDir, {
+				title: `Agent 任务结果隔离待管理员核查：${safeHost}`,
+				markdown: `终端 ${safeHost} (${safeAgentId}) 的任务结果已保全为隔离证据，尚未作为业务扫描结论入库。请管理员核查任务隔离列表；勿误判为终端异常离线或扫描完成。`,
+				urgent: true,
+			});
 		else
 			await sendImNotification(config.dataDir, {
 				title: `终端异常离线告警：${safeHost} (${event.eventType})`,
@@ -442,7 +455,13 @@ export function createManagerServer(
 	};
 	const gateway = new AgentGateway({
 		store,
+		jobStore,
 		offlineExitEnabled: true,
+		authorizeJobReplay: (job) => business?.authorizeJobReplay(job) ?? false,
+		onDurableJobResult: (job, result) => {
+			if (!business) throw new Error("Business result service is not ready");
+			return business.applyDurableJobResult(job, result);
+		},
 		verifyExit: (agentId, frame) => {
 			const reply = exitAuth.verifyExit(agentId, frame);
 			if (reply.t === "exit_denied" && frame.authId) {
@@ -487,6 +506,7 @@ export function createManagerServer(
 		refreshPrincipal: (request) => resolveSessionPrincipal(config.dataDir, auth, request.headers),
 		gateway,
 		agentStore: store,
+		jobStore,
 		fillBaseUrl: () =>
 			process.env.SENTINEL_PUBLIC_BASE_URL ?? `${config.tls ? "https" : "http"}://127.0.0.1:${managerPort}`,
 		onAssignmentsChanged: (userIds) => {
@@ -797,13 +817,19 @@ export function createManagerServer(
 							abnormalCount: 0,
 							lastAbnormalAt: null,
 						};
+			const pendingJobsMap = jobStore.pendingCountsByAgent();
+			const withPendingCount = <T extends { id: string }>(item: T) => ({
+				...item,
+				pendingJobsCount: pendingJobsMap.get(item.id) ?? 0,
+			});
 			if (allowedAgents) {
 				const visible = collectAllPages((offset) => audit.listAgents({ limit: 200, offset }))
 					.filter((item) => allowedAgents.has(item.id))
-					.map(sanitizeAgent);
+					.map(sanitizeAgent)
+					.map(withPendingCount);
 				json(response, 200, { agents: visible.slice(paging.offset, paging.offset + paging.limit) });
 			} else {
-				json(response, 200, { agents: audit.listAgents(paging).map(sanitizeAgent) });
+				json(response, 200, { agents: audit.listAgents(paging).map(sanitizeAgent).map(withPendingCount) });
 			}
 			return true;
 		}
@@ -1099,14 +1125,25 @@ export function createManagerServer(
 			requirePerm(principal, "agents:manage");
 			const targetAgentId = sbom[1] ?? "";
 			const body = z
-				.strictObject({ scopes, timeoutMs: z.number().int().min(1).max(300_000).optional() })
+				.strictObject({
+					scopes,
+					timeoutMs: z.number().int().min(1).max(300_000).optional(),
+					requestId: manualRequestId.optional(),
+				})
 				.parse(await readJson(request));
 			requireCurrentAgentManager(request, targetAgentId);
 			try {
-				const result = await audit.collectSbom(targetAgentId, body.scopes, body.timeoutMs);
+				const result = await audit.collectSbom(
+					targetAgentId,
+					body.scopes,
+					principal.username,
+					body.timeoutMs,
+					body.requestId,
+				);
 				requireCurrentAgentManager(request, targetAgentId);
-				json(response, 200, result);
+				json(response, 202, result);
 			} catch (error) {
+				if (error instanceof ManualRequestConflictError) throw new HttpFailure(409, error.message);
 				if (error instanceof Error && error.message === "Invalid SBOM request")
 					throw new HttpFailure(400, "Invalid SBOM request");
 				throw error;
@@ -1124,10 +1161,18 @@ export function createManagerServer(
 			}
 			requireCurrentAgentManager(request, targetAgentId);
 			try {
-				const result = await audit.executeReadonly(targetAgentId, body.probeKey, safeParams, body.timeoutMs);
+				const result = await audit.executeReadonly(
+					targetAgentId,
+					body.probeKey,
+					safeParams,
+					principal.username,
+					body.timeoutMs,
+					body.requestId,
+				);
 				requireCurrentAgentManager(request, targetAgentId);
-				json(response, 200, result);
+				json(response, 202, result);
 			} catch (error) {
+				if (error instanceof ManualRequestConflictError) throw new HttpFailure(409, error.message);
 				if (error instanceof Error && error.message === "Invalid readonly probe")
 					throw new HttpFailure(400, "Invalid readonly probe");
 				throw error;
@@ -1364,7 +1409,10 @@ export function createManagerServer(
 						? error.status
 						: error instanceof EndpointAuthenticationError
 							? 401
-							: error instanceof ImmutableAuditConflictError || isUniqueConflict
+							: error instanceof ImmutableAuditConflictError ||
+									error instanceof LlmCheckpointBusyError ||
+									error instanceof LlmCheckpointLeaseLostError ||
+									isUniqueConflict
 								? 409
 								: error instanceof InvalidGuardEventError ||
 										error instanceof InvalidGuardSignatureError ||

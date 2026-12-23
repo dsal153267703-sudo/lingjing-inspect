@@ -1,6 +1,8 @@
 /** Hourly remediation SLA tracking and evidence-gated read-only retesting. */
 import { createHash, randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import type { AgentRequestResult, ProbeKey } from "../endpoint/agent-gateway.js";
+import type { AgentJob, AgentJobStore } from "../endpoint/agent-job-store.js";
 import { ALL_PROBE_KEYS } from "../endpoint/agent-protocol.js";
 import { scheduleCron } from "../im/cron.js";
 import type { createInspectionStore, InspectionResult, RemediationTask } from "../inspection-store.js";
@@ -34,11 +36,22 @@ export interface RemediationGateway {
 		probeKey: ProbeKey,
 		params: Record<string, ProbeScalar>,
 		timeoutMs?: number,
+		jobContext?: {
+			reqId?: string;
+			campaignId?: string;
+			systemId?: string;
+			checklistItemId?: string;
+			remediationTaskId?: string;
+			requestedBy?: string;
+			durable?: boolean;
+		},
 	): Promise<AgentRequestResult>;
 }
 export interface RemediationOptions {
 	notify: (notice: RemediationNotice) => Promise<{ queued: boolean; errors?: string[] }>;
 	gateway?: RemediationGateway;
+	db?: DatabaseSync;
+	jobStore?: AgentJobStore;
 	onError?: (error: unknown) => void;
 }
 export interface RemediationProgress {
@@ -252,6 +265,7 @@ export class RemediationService {
 		note: string,
 		assertCanContinue?: (taskId: string, agentId?: string) => void,
 		canUseAgent?: (agentId: string) => boolean,
+		requestedBy?: string,
 	): Promise<RemediationTask> {
 		const task = this.#inspection.remediationTasks.get(taskId);
 		if (
@@ -270,12 +284,13 @@ export class RemediationService {
 		});
 		if (!updated) throw new Error("Remediation task disappeared");
 		this.#log(task.id, ownerId, "submitted", "整改已提交，待只读复测及人工核验");
-		return this.retest(task.id, assertCanContinue, canUseAgent);
+		return this.retest(task.id, assertCanContinue, canUseAgent, requestedBy);
 	}
 	async retest(
 		taskId: string,
 		assertCanContinue?: (taskId: string, agentId?: string) => void,
 		canUseAgent?: (agentId: string) => boolean,
+		requestedBy?: string,
 	): Promise<RemediationTask> {
 		const task = this.#inspection.remediationTasks.get(taskId);
 		if (!task || task.status !== "pending_verify") throw new Error("Remediation is not pending verification");
@@ -304,14 +319,35 @@ export class RemediationService {
 			return task;
 		}
 		assertCanContinue?.(task.id, agentId);
+		if (this.#options.jobStore && !requestedBy)
+			throw new Error("Durable remediation retest requires a recorded requester");
 		let probe: AgentRequestResult;
+		const reqId = this.#options.jobStore ? randomUUID() : null;
 		try {
 			const probeTimeoutMs = FULL_DISK_PROBES.has(item.probe_key) ? 90_000 : 30_000;
-			probe = await gateway.executeReadOnly(agentId, item.probe_key, params, probeTimeoutMs);
+			probe = reqId
+				? await gateway.executeReadOnly(agentId, item.probe_key, params, probeTimeoutMs, {
+						reqId,
+						campaignId: task.campaign_id,
+						systemId: task.system_id,
+						checklistItemId: item.id,
+						remediationTaskId: task.id,
+						requestedBy: requestedBy ?? "",
+						durable: true,
+					})
+				: await gateway.executeReadOnly(agentId, item.probe_key, params, probeTimeoutMs);
 		} catch (error) {
 			probe = { ok: false, error: error instanceof Error ? error.message : "Read-only probe failed" };
 		}
 		assertCanContinue?.(task.id, agentId);
+		if (reqId) {
+			const job = this.#options.jobStore?.get(reqId);
+			if (job && (job.business_committed_at > 0 || job.status === "queued" || job.status === "dispatched")) {
+				// The gateway callback is the only writer of a durable retest receipt.
+				// A timeout is pending, not a final retest failure.
+				return task;
+			}
+		}
 		if (!probe.ok) {
 			this.#log(task.id, "agent", "retest_failed", stripUnsafeControls(probe.error).slice(0, 2048));
 			return task;
@@ -325,6 +361,48 @@ export class RemediationService {
 			`agent=${agentId}; sha256=${digest}; bytes=${probe.data.length}; output=${excerpt}; NOT_AUTO_CLEARED`,
 		);
 		return task;
+	}
+
+	/** One reqId produces at most one durable retest log, including after restart/replay. */
+	applyDurableRetestResult(job: AgentJob, result: AgentRequestResult & { sha256: string }): void {
+		const db = this.#options.db;
+		if (!db || !job.remediation_task_id) throw new Error("Durable retest persistence unavailable");
+		const task = this.#inspection.remediationTasks.get(job.remediation_task_id);
+		const original = task ? this.#inspection.results.get(task.result_id) : undefined;
+		if (
+			!task ||
+			task.status !== "pending_verify" ||
+			!original ||
+			task.system_id !== job.system_id ||
+			task.campaign_id !== job.campaign_id ||
+			original.checklist_item_id !== job.checklist_item_id ||
+			job.job_type !== "readonly_probe"
+		) {
+			throw new Error("Durable retest target changed before result commit");
+		}
+		if (
+			!allRows((offset) => this.#inventory.listAssets(task.system_id, { limit: 200, offset })).some(
+				(asset) => asset.agentId === job.agent_id,
+			)
+		) {
+			throw new Error("Agent is no longer bound to remediation system");
+		}
+		const action = result.ok ? "retest_evidence" : "retest_failed";
+		const detail = result.ok
+			? `reqId=${job.id}; agent=${job.agent_id}; sha256=${result.sha256}; bytes=${result.data.length}; output=${stripUnsafeControls(result.data.toString("utf8", 0, Math.min(result.data.length, 4096)))}; NOT_AUTO_CLEARED`
+			: `reqId=${job.id}; agent=${job.agent_id}; error=${stripUnsafeControls(result.error).slice(0, 2048)}`;
+		const existing = db
+			.prepare("SELECT task_id, action, detail FROM remediation_logs WHERE agent_job_req_id = ?")
+			.get(job.id) as { task_id: string; action: string; detail: string } | undefined;
+		if (existing) {
+			if (existing.task_id !== task.id || existing.action !== action || existing.detail !== detail.slice(0, 8192)) {
+				throw new Error("Conflicting durable retest receipt for reqId");
+			}
+			return;
+		}
+		db.prepare(
+			"INSERT INTO remediation_logs (task_id, actor, action, detail, created_at, agent_job_req_id) VALUES (?, 'agent', ?, ?, ?, ?)",
+		).run(task.id, action, detail.slice(0, 8192), Date.now(), job.id);
 	}
 
 	/** Only an authenticated human reviewer may close, reopen, or accept evidence. */
