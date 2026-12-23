@@ -175,17 +175,17 @@ func ParseMiddlewareVersionOutput(defaultName, output string) (string, string) {
 }
 
 func runBoundedVersionCmd(ctx context.Context, bin string, args ...string) string {
-	info, err := os.Stat(bin)
-	if err != nil || !info.Mode().IsRegular() {
-		return ""
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0 {
+	// SBOM collection is not a license to launch arbitrary host programs as
+	// the privileged Agent. Custom/PATH binaries remain file-only candidates.
+	if !procutil.TrustedVersionBinary(bin) {
 		return ""
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, bin, args...)
 	procutil.ConfigureSilent(cmd)
+	cmd.Env = procutil.TrustedVersionEnvironment()
+	cmd.Dir = procutil.TrustedVersionWorkDir()
 	var buf bytes.Buffer
 	limited := &cappedWriter{w: &buf, limit: 64 << 10}
 	cmd.Stdout = limited

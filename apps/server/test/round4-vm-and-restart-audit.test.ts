@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpsRequest, type IncomingHttpHeaders } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -13,6 +13,7 @@ import { ingestAgentSbom } from "../src/agents/sbom-matcher.js";
 import { parseServerConfig } from "../src/config.js";
 import { openDatabase } from "../src/db.js";
 import { AgentGateway } from "../src/endpoint/agent-gateway.js";
+import { createAgentJobStore } from "../src/endpoint/agent-job-store.js";
 import { ALL_SBOM_SCOPES } from "../src/endpoint/agent-protocol.js";
 import { deriveAgentOfflineReason } from "../src/endpoint/audit-service.js";
 import { createInspectionStore } from "../src/inspection-store.js";
@@ -832,13 +833,26 @@ describe("Round 4 comprehensive audit: RBAC fixes, Agent->Manager reverse-contro
 				},
 			});
 			expect(enrolled.status).toBe(201);
-			// All 8 scopes accepted without crashing with 500 (returns 200 with ok:false "Agent is offline")
+			// All 8 scopes must be durably queued while the Agent is offline.
 			const sbom8 = await req(origin, "POST", "/api/agents/r4-agent-8scope/sbom", {
 				cookie: adminCookie,
 				body: { scopes: [...ALL_SBOM_SCOPES] },
 			});
-			expect(sbom8.status).toBe(200);
-			expect(sbom8.body).toEqual({ ok: false, error: "Agent is offline" });
+			expect(sbom8.status).toBe(202);
+			const sbom8Receipt = sbom8.body as { reqId: string; status: string; queued: boolean; ok: boolean };
+			expect(sbom8Receipt).toMatchObject({ status: "queued", queued: true, ok: false });
+			expect(sbom8Receipt.reqId).toMatch(/^[a-f0-9-]{36}$/);
+			const queuedDb = openDatabase(join(dir, "sentinel.db"));
+			try {
+				expect(createAgentJobStore(queuedDb).get(sbom8Receipt.reqId)).toMatchObject({
+					agent_id: "r4-agent-8scope",
+					job_type: "sbom_collect",
+					status: "queued",
+					manual_request: 1,
+				});
+			} finally {
+				queuedDb.close();
+			}
 			// Offline agent exit-approve returns clean 409 (not 500)
 			expect(
 				(
@@ -1325,7 +1339,15 @@ describe("Round 4 comprehensive audit: RBAC fixes, Agent->Manager reverse-contro
 						ws.send(
 							JSON.stringify({ t: "data", reqId: msg.reqId, seq: 0, b64: payload.toString("base64"), done: true }),
 						);
-						ws.send(JSON.stringify({ t: "result", reqId: msg.reqId, ok: true }));
+						ws.send(
+							JSON.stringify({
+								t: "result",
+								reqId: msg.reqId,
+								ok: true,
+								jobKind: "probe",
+								sha256: createHash("sha256").update(payload).digest("hex"),
+							}),
+						);
 					} else if (msg.t === "sbom_collect" && typeof msg.reqId === "string") {
 						const payload = Buffer.from(
 							JSON.stringify([
@@ -1350,7 +1372,15 @@ describe("Round 4 comprehensive audit: RBAC fixes, Agent->Manager reverse-contro
 						ws.send(
 							JSON.stringify({ t: "data", reqId: msg.reqId, seq: 0, b64: payload.toString("base64"), done: true }),
 						);
-						ws.send(JSON.stringify({ t: "result", reqId: msg.reqId, ok: true }));
+						ws.send(
+							JSON.stringify({
+								t: "result",
+								reqId: msg.reqId,
+								ok: true,
+								jobKind: "sbom",
+								sha256: createHash("sha256").update(payload).digest("hex"),
+							}),
+						);
 					}
 				});
 				ws.on("error", () => {
@@ -1372,15 +1402,38 @@ describe("Round 4 comprehensive audit: RBAC fixes, Agent->Manager reverse-contro
 					cookie: adminCookie1,
 					body: { probeKey: "port_listen_check", params: {} },
 				});
-				expect(probe1.status).toBe(200);
-				expect((probe1.body as { ok: boolean }).ok).toBe(true);
+				expect(probe1.status).toBe(202);
+				const probe1ReqId = (probe1.body as { reqId: string }).reqId;
+				expect(probe1ReqId).toMatch(/^[a-f0-9-]{36}$/);
+				await eventually(async () => {
+					const detail = await req(m1.origin, "GET", `/api/agents/${agentId}/jobs/${probe1ReqId}`, {
+						cookie: adminCookie1,
+					});
+					return detail.status === 200 && (detail.body as { job?: { status?: string } }).job?.status === "completed";
+				});
+				const probe1Evidence = await req(m1.origin, "GET", `/api/agents/${agentId}/jobs/${probe1ReqId}/evidence`, {
+					cookie: adminCookie1,
+				});
+				expect(probe1Evidence.status).toBe(200);
+				expect(probe1Evidence.raw.toString("utf8")).toContain("port_listen_check");
 
 				const sbom1 = await req(m1.origin, "POST", `/api/inventory/systems/${sysId}/sbom/collect`, {
 					cookie: adminCookie1,
 					body: { agentId, scopes: ["os_config", "ports_procs"] },
 				});
-				expect(sbom1.status).toBe(201);
-				const collectedBeforeRestart = (sbom1.body as { components: Array<{ id: string; name: string }> }).components;
+				expect(sbom1.status).toBe(202);
+				const sbomReqId = (sbom1.body as { reqId: string }).reqId;
+				await eventually(async () => {
+					const detail = await req(m1.origin, "GET", `/api/agent-jobs/${sbomReqId}`, { cookie: adminCookie1 });
+					return detail.status === 200 && (detail.body as { job?: { status?: string } }).job?.status === "completed";
+				});
+				const inventoryAfterCollect = await req(m1.origin, "GET", `/api/inventory/systems/${sysId}/sbom`, {
+					cookie: adminCookie1,
+				});
+				expect(inventoryAfterCollect.status).toBe(200);
+				const collectedBeforeRestart = (
+					inventoryAfterCollect.body as { components: Array<{ id: string; name: string }> }
+				).components;
 				expect(collectedBeforeRestart.length).toBeGreaterThan(0);
 
 				// Create campaign + archived report before restart
@@ -1478,8 +1531,19 @@ describe("Round 4 comprehensive audit: RBAC fixes, Agent->Manager reverse-contro
 					cookie: adminCookie2,
 					body: { probeKey: "process_cmdlines", params: { filter: "sentinel" } },
 				});
-				expect(probe2.status).toBe(200);
-				expect((probe2.body as { ok: boolean }).ok).toBe(true);
+				expect(probe2.status).toBe(202);
+				const probe2ReqId = (probe2.body as { reqId: string }).reqId;
+				await eventually(async () => {
+					const detail = await req(m2.origin, "GET", `/api/agents/${agentId}/jobs/${probe2ReqId}`, {
+						cookie: adminCookie2,
+					});
+					return detail.status === 200 && (detail.body as { job?: { status?: string } }).job?.status === "completed";
+				});
+				const probe2Evidence = await req(m2.origin, "GET", `/api/agents/${agentId}/jobs/${probe2ReqId}/evidence`, {
+					cookie: adminCookie2,
+				});
+				expect(probe2Evidence.status).toBe(200);
+				expect(probe2Evidence.raw.toString("utf8")).toContain("process_cmdlines");
 			} finally {
 				agentStopped = true;
 				if (reconnectTimer) clearTimeout(reconnectTimer);

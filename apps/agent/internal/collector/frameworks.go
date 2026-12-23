@@ -451,10 +451,23 @@ func collectJavaEnhanced(ctx context.Context) ([]Component, error) {
 		}
 	}
 
-	// 1. Running Java processes: capture exact -jar / -cp / -Dloader.path / -Dcatalina.home / WorkDir paths.
+	// 1. Running Java processes: capture mapped JARs (/proc/<pid>/maps & fd), safe runtime env homes, and -jar/-cp/-Dloader.path/-Dcatalina.home/WorkDir paths.
 	for _, p := range procs {
 		if !strings.Contains(strings.ToLower(p.Name), "java") {
 			continue
+		}
+		for _, mapped := range p.MappedFiles {
+			lm := strings.ToLower(mapped)
+			if strings.HasSuffix(lm, ".jar") || strings.HasSuffix(lm, ".war") || strings.HasSuffix(lm, ".ear") {
+				directArchives = append(directArchives, mapped)
+			}
+		}
+		for _, envKey := range []string{"CATALINA_HOME", "CATALINA_BASE", "NACOS_HOME", "JETTY_HOME", "TONGWEB_HOME", "WL_HOME"} {
+			if home := p.Env[envKey]; home != "" {
+				addRoot(filepath.Join(home, "lib"))
+				addRoot(filepath.Join(home, "webapps"))
+				addRoot(filepath.Join(home, "target"))
+			}
 		}
 		for i := 0; i < len(p.Args); i++ {
 			arg := p.Args[i]
@@ -681,28 +694,28 @@ func collectPythonEnhanced(ctx context.Context) ([]Component, error) {
 			!strings.Contains(lower, "gunicorn") && !strings.Contains(lower, "celery") {
 			continue
 		}
-		if p.ExePath != "" {
-			envRoot := filepath.Dir(filepath.Dir(p.ExePath))
-			candidates := []string{filepath.Join(envRoot, "Lib", "site-packages")}
-			if matches, err := filepath.Glob(filepath.Join(envRoot, "lib", "python*", "site-packages")); err == nil {
-				candidates = append(candidates, matches...)
+		for _, sp := range pythonSiteDirsForProcess(p) {
+			if seenSite[sp] {
+				continue
 			}
-			for _, sp := range candidates {
-				if seenSite[sp] {
-					continue
-				}
-				seenSite[sp] = true
-				for _, c := range scanSitePackages(sp, 2000) {
-					add(c)
-				}
+			seenSite[sp] = true
+			for _, c := range scanSitePackages(sp, 2000) {
+				add(c)
 			}
 		}
+		pyDirs := InferAppWorkDirs(p.Name, p.Args)
 		if p.WorkDir != "" {
-			reqPath := filepath.Join(p.WorkDir, "requirements.txt")
+			pyDirs = append([]string{p.WorkDir}, pyDirs...)
+		}
+		for _, dir := range pyDirs {
+			reqPath := filepath.Join(dir, "requirements.txt")
 			if data, err := readSmallRegularFile(reqPath, 256<<10); err == nil {
 				for _, c := range ParseRequirementsTxt(bytes.NewReader(data), reqPath) {
 					add(c)
 				}
+			}
+			for _, c := range ParsePythonPyprojectAndPoetryLock(dir) {
+				add(c)
 			}
 		}
 	}
@@ -885,15 +898,16 @@ func collectNodeEnhanced(ctx context.Context) ([]Component, error) {
 			break
 		}
 		lower := strings.ToLower(p.Name)
-		if lower != "node" && lower != "node.exe" {
+		if lower != "node" && lower != "node.exe" && !strings.Contains(lower, "pm2") &&
+			lower != "bun" && lower != "bun.exe" && lower != "deno" && lower != "deno.exe" {
 			continue
 		}
-		dirs := []string{}
+		dirs := InferAppWorkDirs(p.Name, p.Args)
 		if p.WorkDir != "" {
-			dirs = append(dirs, p.WorkDir)
+			dirs = append([]string{p.WorkDir}, dirs...)
 		}
 		for _, arg := range p.Args[min(1, len(p.Args)):] {
-			if strings.HasSuffix(arg, ".js") || strings.HasSuffix(arg, ".mjs") || strings.HasSuffix(arg, ".cjs") {
+			if strings.HasSuffix(arg, ".js") || strings.HasSuffix(arg, ".mjs") || strings.HasSuffix(arg, ".cjs") || strings.HasSuffix(arg, ".ts") {
 				scriptPath := arg
 				if !filepath.IsAbs(scriptPath) && p.WorkDir != "" {
 					scriptPath = filepath.Join(p.WorkDir, scriptPath)
@@ -901,23 +915,31 @@ func collectNodeEnhanced(ctx context.Context) ([]Component, error) {
 				dirs = append(dirs, filepath.Dir(scriptPath), filepath.Dir(filepath.Dir(scriptPath)))
 			}
 		}
-		for _, dir := range dirs {
-			cleaned := filepath.Clean(dir)
-			if seenDirs[cleaned] {
-				continue
-			}
-			seenDirs[cleaned] = true
-			lockPath := filepath.Join(cleaned, "package-lock.json")
-			if data, err := readSmallRegularFile(lockPath, 8<<20); err == nil {
-				if comps, pErr := ParsePackageLockJSON(bytes.NewReader(data), lockPath); pErr == nil {
-					for _, c := range comps {
+		for _, startDir := range dirs {
+			cur := filepath.Clean(startDir)
+			for depth := 0; depth < 4 && cur != "" && cur != "/" && cur != "."; depth++ {
+				if !seenDirs[cur] {
+					seenDirs[cur] = true
+					lockPath := filepath.Join(cur, "package-lock.json")
+					if data, err := readSmallRegularFile(lockPath, 8<<20); err == nil {
+						if comps, pErr := ParsePackageLockJSON(bytes.NewReader(data), lockPath); pErr == nil {
+							for _, c := range comps {
+								add(c)
+							}
+						}
+					}
+					for _, c := range ParseNodeLockAndModules(cur) {
 						add(c)
 					}
-					continue
+					for _, c := range scanNodeModulesDir(filepath.Join(cur, "node_modules")) {
+						add(c)
+					}
 				}
-			}
-			for _, c := range scanNodeModulesDir(filepath.Join(cleaned, "node_modules")) {
-				add(c)
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
 			}
 		}
 	}
@@ -1151,34 +1173,33 @@ func collectWebFrameworks(ctx context.Context) ([]Component, error) {
 		if p.WorkDir != "" {
 			addDir(p.WorkDir)
 		}
+		for _, inferred := range InferAppWorkDirs(p.Name, p.Args) {
+			addDir(inferred)
+		}
+		if wr := p.Env["WEBROOT"]; wr != "" {
+			addDir(wr)
+		}
 		if p.ExePath != "" {
 			lower := strings.ToLower(p.Name)
 			if strings.Contains(lower, "dotnet") || strings.Contains(lower, "w3wp") ||
+				strings.Contains(lower, "iisexpress") || strings.Contains(lower, "kestrel") ||
 				strings.Contains(lower, "php") || strings.Contains(lower, "ruby") ||
 				strings.Contains(lower, "nginx") || strings.Contains(lower, "httpd") || strings.Contains(lower, "apache") {
 				addDir(filepath.Dir(p.ExePath))
 			}
 		}
 	}
+	for _, webRoot := range discoverWebServerRoots() {
+		addDir(webRoot)
+	}
 
-	// 3. Inspect each candidate app directory for PHP composer.lock, WordPress, .NET *.deps.json, Ruby Gemfile.lock.
+	// 3. Inspect each candidate app directory for PHP composer/installed.json/source constants, WordPress, .NET *.deps.json, Ruby Gemfile.lock.
 	for _, dir := range appDirs {
 		if ctx.Err() != nil {
 			break
 		}
-		composerPath := filepath.Join(dir, "composer.lock")
-		if data, err := readSmallRegularFile(composerPath, 8<<20); err == nil {
-			if comps, pErr := ParseComposerLock(bytes.NewReader(data), composerPath); pErr == nil {
-				for _, c := range comps {
-					add(c)
-				}
-			}
-		}
-		wpPath := filepath.Join(dir, "wp-includes", "version.php")
-		if data, err := readSmallRegularFile(wpPath, 64<<10); err == nil {
-			if comp, ok := ParseWordPressVersion(bytes.NewReader(data), wpPath); ok {
-				add(comp)
-			}
+		for _, c := range inspectPHPDir(dir) {
+			add(c)
 		}
 		gemPath := filepath.Join(dir, "Gemfile.lock")
 		if data, err := readSmallRegularFile(gemPath, 2<<20); err == nil {

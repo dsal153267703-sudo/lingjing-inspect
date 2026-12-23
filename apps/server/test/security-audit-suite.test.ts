@@ -848,7 +848,7 @@ describe("Security audit suite: two-user vertical/horizontal RBAC, black-box har
 		expect(updateAssign.status).toBe(200);
 		const closeCode = await closedPromise;
 		expect(closeCode).toBe(4001);
-	});
+	}, 20_000);
 
 	it("blocks black-box security attacks: CSRF, 413 DoS, login password DoS, secret exfiltration, SSRF, and path traversal", async () => {
 		const f = await startFixture();

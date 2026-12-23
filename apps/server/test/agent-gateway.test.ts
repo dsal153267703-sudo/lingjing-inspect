@@ -663,6 +663,49 @@ describe("reverse agent gateway", () => {
 		);
 	});
 
+	it("dispatches a structured local readonly_command template over Agent WS", async () => {
+		const ctx = await context();
+		const { socket } = await enrolled(ctx);
+		const pendingFrame = message(socket);
+		const pendingResult = ctx.gateway.executeReadOnly(hello.agentId, "readonly_command", {
+			commandId: "package_version",
+			subject: "SentinelQaDefinitelyMissing",
+		});
+		const request = await pendingFrame;
+		expect(request).toMatchObject({
+			t: "readonly_probe",
+			probeKey: "readonly_command",
+			params: { commandId: "package_version", subject: "SentinelQaDefinitelyMissing" },
+		});
+		expect(typeof request.reqId).toBe("string");
+		const output = Buffer.from(
+			JSON.stringify({
+				probe: "readonly_command",
+				commandId: "package_version",
+				subject: "SentinelQaDefinitelyMissing",
+				exitCode: 1,
+				stdout: "",
+				complete: true,
+				tool: "dpkg-query",
+			}),
+			"utf8",
+		);
+		socket.send(
+			JSON.stringify({ t: "data", reqId: request.reqId, seq: 0, b64: output.toString("base64"), done: true }),
+		);
+		socket.send(
+			JSON.stringify({
+				t: "result",
+				reqId: request.reqId,
+				ok: true,
+				sha256: createHash("sha256").update(output).digest("hex"),
+				jobKind: "probe",
+			}),
+		);
+		expect(await pendingResult).toEqual({ ok: true, data: output });
+		socket.close();
+	});
+
 	it("marks protected agents abnormal_offline and emits one critical audit at the 35-second stale boundary", async () => {
 		const ctx = await context();
 		await enrolled(ctx);

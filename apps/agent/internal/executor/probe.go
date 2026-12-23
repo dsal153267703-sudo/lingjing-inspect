@@ -1,5 +1,6 @@
 // Package executor executes only hard-coded read-only endpoint probes.
-// Wire parameters select aliases and filters, never paths, shells or commands.
+// Wire parameters select constrained aliases, filters, and approved read-only
+// file paths; they never select arbitrary executables, shells, or commands.
 package executor
 
 import (
@@ -60,7 +61,7 @@ func probePort(value any) (int, bool) {
 	}
 }
 
-// AllowedProbe independently enforces the wire's seven read-only keys and a per-key
+// AllowedProbe independently enforces the wire's eight read-only keys and a per-key
 // parameter allowlist. It is safe to call without the protocol decoder.
 func AllowedProbe(key string, params map[string]any) bool {
 	switch key {
@@ -152,6 +153,8 @@ func AllowedProbe(key string, params map[string]any) bool {
 			}
 		}
 		return true
+	case "readonly_command":
+		return allowedReadOnlyCommand(params)
 	case "file_indicator_check":
 		if !onlyProbeParams(params, "root", "filename", "contentPattern", "maxDepth") {
 			return false
@@ -270,6 +273,8 @@ func ExecuteProbe(ctx context.Context, key string, params map[string]any, timeou
 		auditCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
 		defer cancel()
 		return executeConfigAuditProbe(auditCtx, params)
+	case "readonly_command":
+		return executeReadOnlyCommand(ctx, params, timeoutMS)
 	case "file_indicator_check":
 		indCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
 		defer cancel()

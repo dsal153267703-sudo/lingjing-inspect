@@ -1,11 +1,13 @@
 /** Join owner and read-only endpoint evidence; AI flags are advisory, human verdicts are final. */
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { ChecklistItem, createInspectionStore, InspectionResult } from "../inspection-store.js";
 import type { createInventoryStore, SbomComponent } from "../inventory-store.js";
 import { collectAllPages } from "../lib/pagination.js";
 import { stripUnsafeControls } from "../lib/text-sanitize.js";
-import type { StructuredLlm } from "../llm/llm-client.js";
+import { computeScopeHash, createLlmCheckpointStore, type LlmTaskCheckpoint } from "../llm/checkpoint-store.js";
+import { isLlmTransientDisconnectError, type StructuredLlm } from "../llm/llm-client.js";
 import { parseNoticeAffectedProducts } from "./notice-extractor.js";
 import { type AffectedProduct, componentMatchConfidence } from "./sbom-matcher.js";
 
@@ -38,6 +40,10 @@ export interface TriageCampaignOptions {
 	review?: TriageReviewer;
 	onReviewRequired?: (result: InspectionResult) => Promise<void> | void;
 	authorizeSystem?: (systemId: string) => void;
+	/** Optional SQLite handle for durable per-item checkpointing & exact-unit resume on LLM disconnect. */
+	checkpointDb?: DatabaseSync;
+	checkpointActor?: string;
+	onCheckpoint?: (checkpoint: LlmTaskCheckpoint) => void;
 }
 
 const reviewSchema = z.strictObject({
@@ -138,69 +144,169 @@ export async function triageCampaign(options: TriageCampaignOptions): Promise<In
 	}
 	const allowedComps = options.allowedComponentIds ?? null;
 	const compScopedSystems = options.componentScopedSystemIds ?? null;
-	const merged: InspectionResult[] = [];
-	for (const group of groups.values()) {
-		options.authorizeSystem?.(group.systemId);
+	// Evidence insertion order is not checklist order (agent rows may precede owner
+	// rows). Keep AI review and checkpoint replay deterministic by system and seq.
+	const orderedGroups = [...groups.values()].sort(
+		(left, right) =>
+			left.systemId.localeCompare(right.systemId) ||
+			(items.get(left.itemId)?.seq ?? Number.MAX_SAFE_INTEGER) -
+				(items.get(right.itemId)?.seq ?? Number.MAX_SAFE_INTEGER) ||
+			left.itemId.localeCompare(right.itemId) ||
+			left.dispatchId.localeCompare(right.dispatchId),
+	);
+	const eligibleGroups = orderedGroups.filter((group) => {
 		const item = items.get(group.itemId);
-		if (!item || (!group.owner && !group.agent)) continue;
-		const rawSbom = allRows((offset) => options.inventory.listComponents(group.systemId, { limit: 200, offset }));
+		return Boolean(item && (group.owner || group.agent));
+	});
+	const rawSbomBySystem = new Map<string, SbomComponent[]>();
+	const sbomByGroup = new Map<Group, SbomComponent[]>();
+	const reviewInputSnapshot = eligibleGroups.map((group) => {
+		let rawSbom = rawSbomBySystem.get(group.systemId);
+		if (!rawSbom) {
+			rawSbom = allRows((offset) => options.inventory.listComponents(group.systemId, { limit: 200, offset }));
+			rawSbomBySystem.set(group.systemId, rawSbom);
+		}
 		const isRestricted = Boolean(
 			compScopedSystems?.has(group.systemId) ||
 				(allowedComps && allowedComps.size > 0 && rawSbom.some((comp) => allowedComps.has(comp.id))),
 		);
 		const sbom = isRestricted ? rawSbom.filter((comp) => allowedComps?.has(comp.id)) : rawSbom;
-		const baseline = preliminary(group.owner, group.agent, sbom, products);
-		let decision = baseline;
-		if (reviewer) {
-			try {
-				const proposed = reviewSchema.parse(
-					await reviewer({
-						item,
-						owner: group.owner,
-						agent: group.agent,
-						sbom: sbom.slice(0, 100).map(({ name, version, purl, ecosystem }) => ({ name, version, purl, ecosystem })),
-						products,
-					}),
-				);
-				// AI cannot suppress a deterministic SBOM/endpoint contradiction.
-				if (baseline.flag !== "suspected_fn" || proposed.flag === "suspected_fn") decision = proposed;
-			} catch {
-				/* LLM unavailable: retain deterministic result and demand human review. */
+		sbomByGroup.set(group, sbom);
+		return { item: items.get(group.itemId), owner: group.owner, agent: group.agent, sbom };
+	});
+	const checkpointStore = reviewer && options.checkpointDb ? createLlmCheckpointStore(options.checkpointDb) : null;
+	let checkpointId: string | null = null;
+	let completedKeys = new Set<string>();
+	if (checkpointStore) {
+		const scopeHash = computeScopeHash({
+			actor: options.checkpointActor ?? "",
+			allowed: allowed ? [...allowed].sort() : "all",
+			allowedComponents: allowedComps ? [...allowedComps].sort() : "all",
+			componentScopedSystems: compScopedSystems ? [...compScopedSystems].sort() : "none",
+			products,
+			reviewInputSnapshot,
+		});
+		const resumed = checkpointStore.beginOrResume({
+			taskKind: "campaign_triage",
+			targetId: campaign.id,
+			scopeHash,
+			totalUnits: eligibleGroups.length,
+			payload: { campaignTitle: campaign.title, groupCount: eligibleGroups.length },
+			createdBy: options.checkpointActor ?? "",
+		});
+		checkpointId = resumed.checkpoint.id;
+		completedKeys = resumed.completedKeys;
+	}
+	let llmOfflineDetected = false;
+	const merged: InspectionResult[] = [];
+	try {
+		for (const group of orderedGroups) {
+			options.authorizeSystem?.(group.systemId);
+			const item = items.get(group.itemId);
+			if (!item || (!group.owner && !group.agent)) continue;
+			const unitKey = `${group.dispatchId}:${group.itemId}:${computeScopeHash({ item, owner: group.owner, agent: group.agent, sbom: sbomByGroup.get(group) ?? [], products })}`;
+			if (reviewer && group.merged && completedKeys.has(unitKey)) {
+				// Already AI-reviewed for this exact evidence revision: skip redundant LLM token cost on resume.
+				merged.push(group.merged);
+				continue;
 			}
+			const sbom = sbomByGroup.get(group) ?? [];
+			const baseline = preliminary(group.owner, group.agent, sbom, products);
+			let decision = baseline;
+			let aiReviewed = false;
+			if (reviewer && !llmOfflineDetected) {
+				try {
+					const proposed = reviewSchema.parse(
+						await reviewer({
+							item,
+							owner: group.owner,
+							agent: group.agent,
+							sbom: sbom
+								.slice(0, 100)
+								.map(({ name, version, purl, ecosystem }) => ({ name, version, purl, ecosystem })),
+							products,
+						}),
+					);
+					// AI cannot suppress a deterministic SBOM/endpoint contradiction.
+					if (baseline.flag !== "suspected_fn" || proposed.flag === "suspected_fn") decision = proposed;
+					aiReviewed = true;
+				} catch (error) {
+					if (isLlmTransientDisconnectError(error)) {
+						llmOfflineDetected = true;
+						if (checkpointStore && checkpointId) {
+							const paused = checkpointStore.markPausedOffline(
+								checkpointId,
+								error,
+								completedKeys,
+								eligibleGroups.length,
+							);
+							if (paused) options.onCheckpoint?.(paused);
+						}
+					}
+					/* LLM unavailable: retain deterministic result and demand human review. */
+				}
+			}
+			options.authorizeSystem?.(group.systemId);
+			const now = Date.now();
+			const evidenceText = `owner=${group.owner?.id ?? "none"}; agent=${group.agent?.id ?? "none"}; triage=${decision.flag}`;
+			const changes = {
+				verdict: selectedVerdict(group.owner, group.agent),
+				evidence_text: evidenceText,
+				ai_triage_flag: decision.flag,
+				ai_triage_reason: decision.reason,
+				ai_triage_confidence: decision.confidence,
+				updated_at: now,
+			};
+			const atomicCheckpoint = aiReviewed && checkpointStore && checkpointId && options.checkpointDb;
+			if (atomicCheckpoint) options.checkpointDb?.exec("SAVEPOINT llm_triage_unit");
+			let row: InspectionResult;
+			try {
+				const written = group.merged
+					? options.inspection.results.update(group.merged.id, changes)
+					: options.inspection.results.create({
+							id: randomUUID(),
+							campaign_id: campaign.id,
+							dispatch_id: group.dispatchId,
+							system_id: group.systemId,
+							checklist_item_id: group.itemId,
+							source_type: "merged",
+							evidence_files: "[]",
+							human_verdict: null,
+							human_reviewer: null,
+							created_at: now,
+							...changes,
+						});
+				if (!written) throw new Error("Unable to persist triage result");
+				row = written;
+				if (aiReviewed && checkpointStore && checkpointId) {
+					checkpointStore.markUnitsCompleted(checkpointId, [unitKey], eligibleGroups.length);
+				}
+				if (atomicCheckpoint) options.checkpointDb?.exec("RELEASE SAVEPOINT llm_triage_unit");
+			} catch (error) {
+				if (atomicCheckpoint) {
+					options.checkpointDb?.exec("ROLLBACK TO SAVEPOINT llm_triage_unit");
+					options.checkpointDb?.exec("RELEASE SAVEPOINT llm_triage_unit");
+				}
+				throw error;
+			}
+			if (aiReviewed) completedKeys.add(unitKey);
+			merged.push(row);
+			if (
+				(decision.flag === "suspected_fp" || decision.flag === "suspected_fn") &&
+				group.merged?.ai_triage_flag !== decision.flag
+			)
+				await options.onReviewRequired?.(row);
 		}
-		options.authorizeSystem?.(group.systemId);
-		const now = Date.now();
-		const evidenceText = `owner=${group.owner?.id ?? "none"}; agent=${group.agent?.id ?? "none"}; triage=${decision.flag}`;
-		const changes = {
-			verdict: selectedVerdict(group.owner, group.agent),
-			evidence_text: evidenceText,
-			ai_triage_flag: decision.flag,
-			ai_triage_reason: decision.reason,
-			ai_triage_confidence: decision.confidence,
-			updated_at: now,
-		};
-		const row = group.merged
-			? options.inspection.results.update(group.merged.id, changes)
-			: options.inspection.results.create({
-					id: randomUUID(),
-					campaign_id: campaign.id,
-					dispatch_id: group.dispatchId,
-					system_id: group.systemId,
-					checklist_item_id: group.itemId,
-					source_type: "merged",
-					evidence_files: "[]",
-					human_verdict: null,
-					human_reviewer: null,
-					created_at: now,
-					...changes,
-				});
-		if (!row) throw new Error("Unable to persist triage result");
-		merged.push(row);
-		if (
-			(decision.flag === "suspected_fp" || decision.flag === "suspected_fn") &&
-			group.merged?.ai_triage_flag !== decision.flag
-		)
-			await options.onReviewRequired?.(row);
+		if (!llmOfflineDetected && checkpointStore && checkpointId) {
+			const done =
+				completedKeys.size === eligibleGroups.length
+					? checkpointStore.markCompleted(checkpointId, completedKeys, eligibleGroups.length)
+					: checkpointStore.markFailed(checkpointId, new Error("AI review did not complete every eligible input"));
+			if (done) options.onCheckpoint?.(done);
+		}
+	} catch (error) {
+		if (checkpointStore && checkpointId) checkpointStore.abandon(checkpointId, error);
+		throw error;
 	}
 	return merged;
 }

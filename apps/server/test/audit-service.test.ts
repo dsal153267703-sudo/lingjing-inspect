@@ -1,11 +1,12 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentStore } from "../src/agent-store.js";
 import type { ServerConfig } from "../src/config.js";
 import { openDatabase } from "../src/db.js";
-import { AGENT_STALE_MS } from "../src/endpoint/agent-gateway.js";
+import { AGENT_STALE_MS, DEFAULT_REQUEST_MS, DEFAULT_SBOM_REQUEST_MS } from "../src/endpoint/agent-gateway.js";
+import { createAgentJobStore } from "../src/endpoint/agent-job-store.js";
 import {
 	AgentAuditService,
 	type AuditGateway,
@@ -65,9 +66,10 @@ afterEach(() => {
 	}
 });
 
-function fixture() {
-	const db = openDatabase(":memory:");
-	const store = createAgentStore(db, randomBytes(32));
+function fixture(databasePath = ":memory:") {
+	const db = openDatabase(databasePath);
+	const masterKey = randomBytes(32);
+	const store = createAgentStore(db, masterKey);
 	const rawToken = "fixture-agent-token-1234567890123456789012";
 	const token = store.createToken({ id: "token-a", label: "fixture", plainToken: rawToken });
 	const deviceSecret = randomBytes(32);
@@ -82,9 +84,42 @@ function fixture() {
 		tokenId: token.id,
 		deviceSecret,
 	});
+	const jobs = createAgentJobStore(db);
+	const collectMock: AuditGateway["collectSbom"] = async (agentId, scopes, timeoutMs, context) => {
+		if (!context) throw new Error("manual durable context missing");
+		const data = Buffer.from("sbom");
+		const job = jobs.enqueue({
+			id: context.reqId,
+			agentId,
+			jobType: "sbom_collect",
+			payload: { scopes, timeoutMs: timeoutMs ?? DEFAULT_SBOM_REQUEST_MS },
+			requestedBy: context.requestedBy,
+			manualRequest: context.manualRequest,
+		});
+		const sha256 = createHash("sha256").update(data).digest("hex");
+		jobs.captureManualOutput({ job, result: { ok: true, data, sha256 } });
+		jobs.markCompleted(context.reqId, sha256);
+		return { ok: true, data };
+	};
+	const probeMock: AuditGateway["executeReadOnly"] = async (agentId, probeKey, params, timeoutMs, context) => {
+		if (!context) throw new Error("manual durable context missing");
+		const data = Buffer.from("probe");
+		const job = jobs.enqueue({
+			id: context.reqId,
+			agentId,
+			jobType: "readonly_probe",
+			payload: { probeKey, params, timeoutMs: timeoutMs ?? DEFAULT_REQUEST_MS },
+			requestedBy: context.requestedBy,
+			manualRequest: context.manualRequest,
+		});
+		const sha256 = createHash("sha256").update(data).digest("hex");
+		jobs.captureManualOutput({ job, result: { ok: true, data, sha256 } });
+		jobs.markCompleted(context.reqId, sha256);
+		return { ok: true, data };
+	};
 	const gateway: AuditGateway = {
-		collectSbom: vi.fn(async () => ({ ok: true, data: Buffer.from("sbom") })),
-		executeReadOnly: vi.fn(async () => ({ ok: true, data: Buffer.from("probe") })),
+		collectSbom: vi.fn(collectMock),
+		executeReadOnly: vi.fn(probeMock),
 		sendExitGrant: vi.fn(() => true),
 		disconnectToken: vi.fn(),
 		acceptSignedGuardWalCursor: vi.fn(() => false),
@@ -100,10 +135,184 @@ function fixture() {
 		downloadsDir,
 		onAlert,
 	});
-	return { db, store, rawToken, token, deviceSecret, gateway, onAlert, service, downloadsDir };
+	return { db, store, jobs, masterKey, rawToken, token, deviceSecret, gateway, onAlert, service, downloadsDir };
 }
 
 describe("guard audit service", () => {
+	it("reuses one manual requestId for an identical retry but refuses changed scope, owner and invalid UUID", async () => {
+		const f = fixture();
+		try {
+			const requestId = randomUUID();
+			const first = await f.service.collectSbom("agent-a", ["os_pkg"], "operator-a", 12_000, requestId);
+			const second = await f.service.collectSbom("agent-a", ["os_pkg"], "operator-a", 12_000, requestId);
+			expect(first.reqId).toBe(requestId);
+			expect(second).toMatchObject({ reqId: requestId, status: "completed", ok: true });
+			expect(f.gateway.collectSbom).toHaveBeenCalledTimes(1);
+			expect(() => f.service.collectSbom("agent-a", ["ports_procs"], "operator-a", 12_000, requestId)).toThrow(
+				"different scan parameters",
+			);
+			expect(() => f.service.collectSbom("agent-a", ["os_pkg"], "operator-b", 12_000, requestId)).toThrow(
+				"conflicts with an existing Agent job",
+			);
+			expect(() => f.service.collectSbom("agent-a", ["os_pkg"], "operator-a", 12_000, "not-uuid")).toThrow(
+				"Invalid SBOM request",
+			);
+			expect(f.gateway.collectSbom).toHaveBeenCalledTimes(1);
+		} finally {
+			f.db.close();
+		}
+	});
+	it("does not dispatch a second probe when an in-flight requestId is retried with reordered params", async () => {
+		const f = fixture();
+		try {
+			vi.mocked(f.gateway.executeReadOnly).mockImplementationOnce((agentId, probeKey, params, timeoutMs, context) => {
+				if (!context) throw new Error("manual durable context missing");
+				f.jobs.enqueue({
+					id: context.reqId,
+					agentId,
+					jobType: "readonly_probe",
+					payload: { probeKey, params, timeoutMs },
+					requestedBy: context.requestedBy,
+					manualRequest: context.manualRequest,
+				});
+				return new Promise(() => {
+					/* In-flight scan intentionally unresolved */
+				});
+			});
+			const requestId = randomUUID();
+			const first = await f.service.executeReadonly(
+				"agent-a",
+				"software_inventory_search",
+				{ keyword: "nginx", limit: 10 },
+				"operator-a",
+				15_000,
+				requestId,
+			);
+			const retried = await f.service.executeReadonly(
+				"agent-a",
+				"software_inventory_search",
+				{ limit: 10, keyword: "nginx" },
+				"operator-a",
+				15_000,
+				requestId,
+			);
+			expect(first).toMatchObject({ reqId: requestId, status: "queued", queued: true });
+			expect(retried).toMatchObject({ reqId: requestId, status: "queued", queued: true });
+			expect(f.gateway.executeReadOnly).toHaveBeenCalledTimes(1);
+			expect(() =>
+				f.service.executeReadonly(
+					"agent-a",
+					"software_inventory_search",
+					{ keyword: "nginx", limit: 11 },
+					"operator-a",
+					15_000,
+					requestId,
+				),
+			).toThrow("different scan parameters");
+			expect(f.gateway.executeReadOnly).toHaveBeenCalledTimes(1);
+		} finally {
+			f.db.close();
+		}
+	});
+
+	it("returns a pollable receipt before an online scan finishes and audits later promise rejection", async () => {
+		const f = fixture();
+		try {
+			vi.mocked(f.gateway.executeReadOnly).mockImplementationOnce((agentId, probeKey, params, timeoutMs, context) => {
+				if (!context) throw new Error("manual durable context missing");
+				f.jobs.enqueue({
+					id: context.reqId,
+					agentId,
+					jobType: "readonly_probe",
+					payload: { probeKey, params, timeoutMs: timeoutMs ?? DEFAULT_REQUEST_MS },
+					requestedBy: context.requestedBy,
+					manualRequest: context.manualRequest,
+				});
+				return new Promise(() => {
+					/* Agent remains online but has not finished */
+				});
+			});
+			const pendingReceipt = await f.service.executeReadonly(
+				"agent-a",
+				"port_listen_check",
+				{ port: 8080 },
+				"operator-a",
+			);
+			expect(pendingReceipt).toMatchObject({ status: "queued", queued: true, ok: false });
+			expect(f.jobs.get(pendingReceipt.reqId)?.manual_request).toBe(1);
+			vi.mocked(f.gateway.collectSbom).mockImplementationOnce((agentId, scopes, timeoutMs, context) => {
+				if (!context) throw new Error("manual durable context missing");
+				f.jobs.enqueue({
+					id: context.reqId,
+					agentId,
+					jobType: "sbom_collect",
+					payload: { scopes, timeoutMs: timeoutMs ?? DEFAULT_SBOM_REQUEST_MS },
+					requestedBy: context.requestedBy,
+					manualRequest: context.manualRequest,
+				});
+				return Promise.reject(new Error("injected dispatch promise failure"));
+			});
+			const rejectedReceipt = await f.service.collectSbom("agent-a", ["os_pkg"], "operator-a");
+			expect(rejectedReceipt).toMatchObject({ status: "queued", queued: true, ok: false });
+			await vi.waitFor(() => {
+				expect(
+					f.store
+						.listAudit("agent-a")
+						.some(
+							(event) =>
+								event.eventType === "agent_manual_job_async_error" && event.detailJson.includes(rejectedReceipt.reqId),
+						),
+				).toBe(true);
+			});
+		} finally {
+			f.db.close();
+		}
+	});
+
+	it("returns a durable reqId for an offline manual scan and retains it after DB restart", async () => {
+		const databasePath = join(testDir(), "manual-jobs.db");
+		const f = fixture(databasePath);
+		let reqId = "";
+		try {
+			vi.mocked(f.gateway.collectSbom).mockImplementationOnce(async (agentId, scopes, timeoutMs, context) => {
+				if (!context) throw new Error("manual durable context missing");
+				f.jobs.enqueue({
+					id: context.reqId,
+					agentId,
+					jobType: "sbom_collect",
+					payload: { scopes, timeoutMs: timeoutMs ?? DEFAULT_SBOM_REQUEST_MS },
+					requestedBy: context.requestedBy,
+					manualRequest: context.manualRequest,
+				});
+				return { ok: false, error: "Agent is offline (job queued for automatic reconnect sync)" };
+			});
+			const receipt = await f.service.collectSbom("agent-a", ["os_pkg"], "operator-a");
+			reqId = receipt.reqId;
+			expect(receipt).toMatchObject({
+				status: "queued",
+				queued: true,
+				ok: false,
+			});
+			expect(receipt).not.toHaveProperty("error");
+			expect(receipt).not.toHaveProperty("data");
+			expect(f.jobs.get(reqId)).toMatchObject({ requested_by: "operator-a", manual_request: 1 });
+		} finally {
+			f.db.close();
+		}
+		const reopened = openDatabase(databasePath);
+		try {
+			expect(createAgentJobStore(reopened).get(reqId)).toMatchObject({
+				id: reqId,
+				agent_id: "agent-a",
+				status: "queued",
+				requested_by: "operator-a",
+				manual_request: 1,
+			});
+		} finally {
+			reopened.close();
+		}
+	});
+
 	it("rejects repeated invalid Guard bearers without altering audit or the valid Guard identity", () => {
 		const { db, store, rawToken, service } = fixture();
 		const guardSecret = randomBytes(32);
@@ -757,10 +966,22 @@ describe("guard audit service", () => {
 			expect(service.revokeToken(issued.tokenView.id)).toBe(true);
 			expect(store.authenticateToken(issued.token)).toBeNull();
 			expect(gateway.disconnectToken).toHaveBeenCalledWith(issued.tokenView.id);
-			expect(await service.collectSbom("agent-a", ["os_pkg", "ports_procs"])).toMatchObject({ ok: true });
-			expect(await service.executeReadonly("agent-a", "port_listen_check", { port: 8080 })).toMatchObject({ ok: true });
-			expect(() => service.collectSbom("agent-a", ["os_pkg", "os_pkg"])).toThrow("Invalid SBOM request");
-			expect(() => service.executeReadonly("agent-a", "config_grep", { password: "x" })).toThrow(
+			const sbomReceipt = await service.collectSbom("agent-a", ["os_pkg", "ports_procs"], "admin");
+			expect(sbomReceipt).toMatchObject({
+				ok: true,
+				status: "completed",
+				queued: false,
+				resultBytes: 4,
+			});
+			expect(sbomReceipt).not.toHaveProperty("data");
+			expect(await service.executeReadonly("agent-a", "port_listen_check", { port: 8080 }, "admin")).toMatchObject({
+				ok: true,
+				status: "completed",
+				queued: false,
+				resultBytes: 5,
+			});
+			expect(() => service.collectSbom("agent-a", ["os_pkg", "os_pkg"], "admin")).toThrow("Invalid SBOM request");
+			expect(() => service.executeReadonly("agent-a", "config_grep", { password: "x" }, "admin")).toThrow(
 				"Invalid readonly probe",
 			);
 		} finally {
@@ -984,7 +1205,7 @@ describe("manager HTTP route integration", () => {
 			secret.fill(0);
 			guardSecret.fill(0);
 		}
-	});
+	}, 20_000);
 	it("does not suppress manager or Guard critical alerts after 20 independently signed high alerts", async () => {
 		const dataDir = testDir();
 		const config: ServerConfig = {

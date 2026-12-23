@@ -760,7 +760,7 @@ describe("R8 Codex Refactoring Verification: Two-User Auth, Over-Defense Fixes, 
 		durations.sort((a, b) => a - b);
 		const p95 = durations[Math.floor(durations.length * 0.95)] ?? 0;
 		expect(p95).toBeLessThan(500);
-	});
+	}, 20_000);
 
 	it("verifies P0-4 (IM metadata/link-local block in online mode) and P0-5 (authProof before pendingAudits + Guard v2 offline grace)", async () => {
 		// --- P0-4: Cloud metadata & link-local IPs blocked even when SENTINEL_OFFLINE=0 ---

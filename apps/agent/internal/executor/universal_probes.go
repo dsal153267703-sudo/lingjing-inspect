@@ -54,6 +54,24 @@ var AllowedServiceAliases = map[string]bool{
 	"go": true, "dotnet": true, "docker": true, "containerd": true, "kubelet": true,
 	"haproxy": true, "caddy": true, "traefik": true, "grafana": true, "prometheus": true,
 	"git": true, "curl": true, "sudo": true,
+	// Live zero-downtime web/application framework aliases (inspected via live process introspection + disk SBOM)
+	"spring-boot": true, "spring-framework": true, "struts2": true, "shiro": true,
+	"fastjson": true, "log4j2": true, "jackson": true, "undertow": true, "druid": true, "mybatis": true,
+	"django": true, "flask": true, "fastapi": true,
+	"express": true, "nextjs": true, "nuxtjs": true, "vue": true, "react": true,
+	"thinkphp": true, "laravel": true, "symfony": true, "wordpress": true,
+	"aspnetcore": true, "gin": true,
+}
+
+var inventoryBackedServiceAliases = map[string]bool{
+	"tomcat": true, "jetty": true, "weblogic": true, "tongweb": true,
+	"nacos": true, "kafka": true, "zookeeper": true,
+	"spring-boot": true, "spring-framework": true, "struts2": true, "shiro": true,
+	"fastjson": true, "log4j2": true, "jackson": true, "undertow": true, "druid": true, "mybatis": true,
+	"django": true, "flask": true, "fastapi": true,
+	"express": true, "nextjs": true, "nuxtjs": true, "vue": true, "react": true,
+	"thinkphp": true, "laravel": true, "symfony": true, "wordpress": true,
+	"aspnetcore": true, "gin": true,
 }
 
 type serviceBinaryTemplate struct {
@@ -109,7 +127,7 @@ var (
 	reConfigTarget  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	allowedRootKeys = map[string]bool{
 		"full_disk": true,
-		"webroot": true, "opt": true, "usr_local": true, "app": true,
+		"webroot":   true, "opt": true, "usr_local": true, "app": true,
 		"etc": true, "java_libs": true, "running_apps": true, "program_files": true,
 	}
 )
@@ -175,14 +193,18 @@ func QueryWindowsHotfixes(ctx context.Context, timeoutMS int) ([]string, error) 
 }
 
 func runFixedProbeAllowNonZero(ctx context.Context, timeoutMS int, binary string, args ...string) ([]byte, error) {
-	info, err := os.Stat(binary)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("service binary unavailable")
+	// A fixed argument is not a read-only guarantee when the executable itself
+	// is supplied by a lower-privilege application directory or PATH. Never
+	// execute such a file as the privileged Agent, even for `--version`.
+	if !procutil.TrustedVersionBinary(binary) {
+		return nil, errors.New("service binary is not trusted for execution")
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, binary, args...)
 	procutil.ConfigureSilent(cmd)
+	cmd.Env = procutil.TrustedVersionEnvironment()
+	cmd.Dir = procutil.TrustedVersionWorkDir()
 	var stdout, stderr limitedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -240,8 +262,15 @@ func findRunningBinaryByNames(ctx context.Context, names []string) string {
 		if linkErr != nil {
 			continue
 		}
-		exe = strings.TrimSuffix(exe, " (deleted)")
+		if strings.HasSuffix(exe, " (deleted)") {
+			continue
+		}
 		if want[strings.ToLower(filepath.Base(exe))] {
+			procInfo, procErr := os.Stat(filepath.Join("/proc", ent.Name(), "exe"))
+			fileInfo, fileErr := os.Stat(exe)
+			if procErr != nil || fileErr != nil || !os.SameFile(procInfo, fileInfo) {
+				continue
+			}
 			return exe
 		}
 	}
@@ -278,7 +307,7 @@ func executeServiceVersionProbe(ctx context.Context, alias string, timeoutMS int
 		}
 		return runFixedProbeAllowNonZero(ctx, timeoutMS, filepath.Join(root, "System32", "reg.exe"), "query", `HKLM\SOFTWARE\Microsoft\InetStp`, "/v", "VersionString")
 	}
-	if alias == "tomcat" || alias == "jetty" || alias == "weblogic" || alias == "tongweb" || alias == "nacos" || alias == "kafka" || alias == "zookeeper" {
+	if inventoryBackedServiceAliases[alias] {
 		invSearchMu.RLock()
 		fn := invSearchFn
 		invSearchMu.RUnlock()
@@ -292,51 +321,16 @@ func executeServiceVersionProbe(ctx context.Context, alias string, timeoutMS int
 	if !ok {
 		return nil, errors.New("unsupported service_version alias")
 	}
-	// 1. Prefer live running process executable (finds green/custom-compiled nginx, redis, mysql, etc.).
+	// Only a live executable can support a running-version probe. A stopped
+	// binary on disk belongs in the inventory as an artifact, not a runtime
+	// compliance verdict. Custom or application-writable binaries are never
+	// executed with Agent privileges.
 	bin := findRunningBinaryByNames(ctx, spec.names)
-	// 2. Check well-known install paths.
 	if bin == "" {
-		paths := spec.fixedLinux
-		if runtime.GOOS == "windows" {
-			paths = spec.fixedWindows
-		}
-		for _, candidate := range paths {
-			if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() {
-				bin = candidate
-				break
-			}
-		}
+		return []byte(alias + ": version unassessed; no verified live executable\n"), nil
 	}
-	// 3. Fallback to PATH lookup ONLY for the allowlisted executable names.
-	if bin == "" {
-		for _, name := range spec.names {
-			n := name
-			if runtime.GOOS == "windows" {
-				n += ".exe"
-			}
-			if found, err := exec.LookPath(n); err == nil {
-				bin = found
-				break
-			}
-		}
-	}
-	// 4. Full-disk silent discovery fallback (finds custom-installed stopped binaries in any path/drive).
-	if bin == "" {
-		idx := diskscan.BuildHostIndex(ctx, discoverRunningAppDirs(ctx), 0)
-		want := map[string]bool{}
-		for _, n := range spec.names {
-			want[strings.ToLower(n)] = true
-			want[strings.ToLower(n)+".exe"] = true
-		}
-		for _, candidate := range idx.MiddlewareBinaries {
-			if want[strings.ToLower(filepath.Base(candidate))] {
-				bin = candidate
-				break
-			}
-		}
-	}
-	if bin == "" {
-		return []byte(alias + ": not installed or not found on host\n"), nil
+	if !procutil.TrustedVersionBinary(bin) {
+		return []byte(alias + ": version unassessed; live executable is outside trusted system scope\n"), nil
 	}
 	if spec.preferGoInfo {
 		if bi, err := buildinfo.ReadFile(bin); err == nil && bi != nil && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
@@ -612,6 +606,7 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 	presetPaths, filename := configPresetPaths(target)
 	files := make([]string, 0, 16)
 	seen := map[string]bool{}
+	discoveryTruncated := false
 	addFile := func(p string) {
 		cleaned := filepath.Clean(p)
 		if seen[cleaned] || IsDeniedSecretPath(cleaned) || len(files) >= 64 {
@@ -632,6 +627,7 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 	if filename != "" && len(files) < 64 {
 		runningDirs := discoverRunningAppDirs(ctx)
 		cachedIdx = diskscan.BuildHostIndex(ctx, runningDirs, 0)
+		discoveryTruncated = cachedIdx.Stats.Truncated
 		lowerName := strings.ToLower(filename)
 		for _, p := range cachedIdx.ConfigFilesByBase[lowerName] {
 			addFile(p)
@@ -639,7 +635,7 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 		// If filename is a custom target not in the pre-indexed config set and not yet found, run direct full-disk walk.
 		if len(files) == 0 {
 			var foundMu sync.Mutex
-			diskscan.WalkFullDisk(ctx, diskscan.WalkOptions{
+			walkStats := diskscan.WalkFullDisk(ctx, diskscan.WalkOptions{
 				PriorityRoots:   runningDirs,
 				MaxDepth:        24,
 				MaxEntries:      2500000,
@@ -658,6 +654,7 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 					return true
 				},
 			})
+			discoveryTruncated = discoveryTruncated || walkStats.Truncated
 		}
 	}
 
@@ -667,14 +664,18 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 	}
 	findings := make([]fileFinding, 0, len(files))
 	totalMatches := 0
+	checkedSources := 0
+	readErrors := 0
 	for _, fpath := range files {
 		if ctx.Err() != nil {
 			break
 		}
 		content, err := readSafeConfigContent(fpath, 512<<10)
 		if err != nil {
+			readErrors++
 			continue
 		}
+		checkedSources++
 		matchedRaw := matchingProbeLines(content, re)
 		lines := []string{}
 		sc := bufio.NewScanner(bytes.NewReader(matchedRaw))
@@ -695,7 +696,6 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 	}
 
 	// Also audit embedded Spring Boot / Java configs inside BOTH running and full-disk discovered Fat JARs (BOOT-INF/classes/*).
-	checkedSources := len(files)
 	if isJavaConfigTarget(filename) && checkedSources < 64 {
 		seenJars := map[string]bool{}
 		jarCandidates := make([]string, 0, 32)
@@ -708,6 +708,7 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 		}
 		if cachedIdx == nil {
 			cachedIdx = diskscan.BuildHostIndex(ctx, discoverRunningAppDirs(ctx), 0)
+			discoveryTruncated = discoveryTruncated || cachedIdx.Stats.Truncated
 		}
 		for _, jp := range cachedIdx.JarArchives {
 			if len(jarCandidates) >= 32 {
@@ -733,9 +734,19 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	incomplete := discoveryTruncated || readErrors > 0 || len(files) >= 64
 
 	status := "observed"
-	if checkedSources == 0 {
+	if incomplete {
+		if expect == "must_not_match" && totalMatches > 0 {
+			status = "non_compliant"
+		} else {
+			status = "incomplete"
+		}
+	} else if checkedSources == 0 {
 		status = "not_found"
 	} else if expect == "must_match" {
 		if totalMatches > 0 {
@@ -755,7 +766,9 @@ func executeConfigAuditProbe(ctx context.Context, params map[string]any) ([]byte
 		"target":       target,
 		"expect":       expect,
 		"status":       status,
+		"complete":     !incomplete,
 		"filesChecked": checkedSources,
+		"readErrors":   readErrors,
 		"totalMatches": totalMatches,
 		"findings":     findings,
 	})
@@ -913,9 +926,9 @@ func readConfigInsideFatJar(jarPath, filename string, re *regexp.Regexp) []embed
 	}
 	wantLower := strings.ToLower(filename)
 	candidates := map[string]bool{
-		wantLower:                        true,
-		"boot-inf/classes/" + wantLower:  true,
-		"web-inf/classes/" + wantLower:   true,
+		wantLower:                       true,
+		"boot-inf/classes/" + wantLower: true,
+		"web-inf/classes/" + wantLower:  true,
 	}
 	// If querying application.yml, also check application.properties & application.yaml inside the Fat JAR.
 	if wantLower == "application.yml" {

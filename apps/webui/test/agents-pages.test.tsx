@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { CheckAgent } from "../src/pages/AgentsPage.js";
-import { AgentsPage, agentStatus, installationParameters } from "../src/pages/AgentsPage.js";
+import { AgentsPage, agentStatus, installationParameters, resultText } from "../src/pages/AgentsPage.js";
 import type { AgentAuditEvent } from "../src/pages/ExitAuditPage.js";
 import { auditEventLabel, auditSummary, ExitAuditPage, secondsUntil } from "../src/pages/ExitAuditPage.js";
 
@@ -57,6 +57,15 @@ const audit: AgentAuditEvent = {
 };
 
 describe("灵镜探针与退出审计页面", () => {
+	it("手动终端任务排队时不把 API 接收误显示为扫描完成", () => {
+		expect(resultText({ ok: false, queued: true, status: "queued", reqId: "job-qa-1" })).toContain(
+			"尚未证明终端扫描完成",
+		);
+		expect(
+			resultText({ ok: true, status: "completed", reqId: "job-qa-1", resultBytes: 22, resultSha256: "a".repeat(64) }),
+		).toContain("终端结果已持久化");
+		expect(resultText({ ok: false, status: "failed", error: "disk full", reqId: "job-qa-1" })).toContain("disk full");
+	});
 	it("renders the managed endpoint list with offline reason and killer app without watchdog wording", () => {
 		const html = renderToStaticMarkup(<AgentsPage initialAgents={[agent, killedAgent]} />);
 		expect(html).toContain("灵镜探针");
@@ -124,6 +133,7 @@ describe("灵镜探针与退出审计页面", () => {
 		expect(auditEventLabel("offline_exit_reported")).toBe("离线退出补报");
 		expect(auditEventLabel("agent_guard_claim")).toContain("未独立验证");
 		expect(auditEventLabel("guard_heartbeat_stale")).toContain("独立心跳失联");
+		expect(auditEventLabel("agent_job_result_quarantined")).toBe("任务结果已隔离，待管理员核查");
 		expect(auditSummary({ ...audit, eventType: "legacy_guard_claim" })).toContain("不能据此确认强退");
 		expect(auditSummary({ ...audit, eventType: "legacy_guard_claim" })).not.toContain("任务管理器");
 		expect(auditEventLabel("guard_detected_kill", JSON.stringify({ reportSource: "guard_http" }))).toContain(

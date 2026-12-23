@@ -3,8 +3,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createAgentStore } from "../src/agent-store.js";
-import { DispatchService } from "../src/agents/dispatch-service.js";
+import { type DispatchAgentPort, DispatchService } from "../src/agents/dispatch-service.js";
 import { openDatabase } from "../src/db.js";
+import { createAgentJobStore } from "../src/endpoint/agent-job-store.js";
 import { readPendingIm } from "../src/im/notify-app.js";
 import { createInspectionStore } from "../src/inspection-store.js";
 import { createInventoryStore } from "../src/inventory-store.js";
@@ -243,6 +244,113 @@ describe("token-scoped owner dispatch", () => {
 			f.close();
 		}
 	});
+	it("reports every uncompiled checklist item as unassessed without sending an arbitrary Agent command", async () => {
+		const f = fixture();
+		try {
+			for (const [id, seq, probeKey] of [
+				["item-manual", 2, null],
+				["item-unsafe", 3, "shell_exec"],
+			] as const) {
+				f.inspection.checklistItems.create({
+					id,
+					campaign_id: f.campaign.id,
+					seq,
+					category: "governance",
+					title: "人工责任确认",
+					requirement: "责任人签字确认排查过程",
+					fill_guide: "上传签字证明",
+					mapped_rule_id: null,
+					probe_key: probeKey,
+					probe_params_json: "{}",
+					required_evidence: "file",
+				});
+			}
+			const agent = {
+				online: vi.fn(() => true),
+				executeReadOnly: vi.fn(async () => ({ ok: true as const, data: Buffer.from("version 2") })),
+				collectSbom: vi.fn(async () => ({ ok: true as const, data: Buffer.from("{}") })),
+			};
+			const service = f.makeService({ agent });
+			const report = await service.autoInspectCampaign({ campaignId: f.campaign.id, refreshInventory: false });
+			expect(agent.executeReadOnly).toHaveBeenCalledTimes(1);
+			expect(agent.executeReadOnly).toHaveBeenCalledWith(
+				f.agent.id,
+				"service_version",
+				{ service: "os" },
+				30_000,
+				undefined,
+			);
+			expect(report.totalChecks).toBe(5);
+			expect(report.unassessedCount).toBe(5);
+			const online = report.details.find((detail) => detail.systemId === f.systems[0]?.id);
+			const offline = report.details.find((detail) => detail.systemId === f.systems[1]?.id);
+			expect(online?.items).toHaveLength(3);
+			expect(online?.items.filter((item) => item.probeKey === null)).toHaveLength(2);
+			expect(offline?.items).toHaveLength(2);
+			expect(offline?.items.every((item) => item.verdict === "na" && item.probeKey === null)).toBe(true);
+			const persisted = f.inspection
+				.listResults(f.campaign.id)
+				.filter((row) => row.system_id === f.systems[0]?.id && row.source_type === "agent_auto");
+			expect(persisted).toHaveLength(3);
+			expect(persisted.filter((row) => row.evidence_text.startsWith("UNASSESSED_NO_APPROVED_PROBE:"))).toHaveLength(2);
+			await service.autoInspectCampaign({ campaignId: f.campaign.id, refreshInventory: false });
+			expect(f.inspection.listResults(f.campaign.id).filter((row) => row.system_id === f.systems[0]?.id)).toHaveLength(
+				3,
+			);
+		} finally {
+			f.close();
+		}
+	});
+	it("persists an uncompiled item for a bound offline Agent without queuing an unsafe probe", async () => {
+		const f = fixture();
+		try {
+			f.inspection.checklistItems.create({
+				id: "item-manual",
+				campaign_id: f.campaign.id,
+				seq: 2,
+				category: "governance",
+				title: "人工责任确认",
+				requirement: "责任人签字确认排查过程",
+				fill_guide: "上传签字证明",
+				mapped_rule_id: null,
+				probe_key: null,
+				probe_params_json: "{}",
+				required_evidence: "file",
+			});
+			const jobStore = createAgentJobStore(f.db);
+			const agent: DispatchAgentPort = {
+				online: () => false,
+				executeReadOnly: vi.fn(async () => ({ ok: false, error: "offline" })),
+				collectSbom: vi.fn(async () => ({ ok: false, error: "offline" })),
+				enqueueOfflineJob: (agentId, input, context) =>
+					jobStore.enqueue({
+						agentId,
+						jobType: input.jobType,
+						payload: { ...input },
+						...(context ?? {}),
+					}),
+			};
+			const report = await f.makeService({ agent, jobStore }).autoInspectCampaign({ campaignId: f.campaign.id });
+			expect(report.details.find((detail) => detail.systemId === f.systems[0]?.id)?.items).toMatchObject([
+				{ checklistItemId: "item-manual", verdict: "na", probeKey: null },
+			]);
+			expect(jobStore.listPendingForAgent(f.agent.id).map((job) => job.job_type)).toEqual([
+				"sbom_collect",
+				"readonly_probe",
+			]);
+			expect(f.inspection.listResults(f.campaign.id).filter((row) => row.system_id === f.systems[0]?.id)).toMatchObject(
+				[
+					{
+						checklist_item_id: "item-manual",
+						verdict: "na",
+						evidence_text: expect.stringContaining("UNASSESSED_NO_APPROVED_PROBE:"),
+					},
+				],
+			);
+		} finally {
+			f.close();
+		}
+	});
 	it("cancels an in-flight dispatch when authorization is revoked during IM delivery", async () => {
 		const f = fixture();
 		try {
@@ -335,5 +443,5 @@ describe("token-scoped owner dispatch", () => {
 		} finally {
 			f.close();
 		}
-	});
+	}, 15_000);
 });

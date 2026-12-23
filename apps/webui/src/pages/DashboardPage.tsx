@@ -34,7 +34,7 @@ import {
 } from "antd";
 import type { KeyboardEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { apiJson } from "../lib/api.js";
+import { apiJson, postJson } from "../lib/api.js";
 import {
 	auditEventLabel,
 	criticalityMeta,
@@ -140,6 +140,18 @@ interface RemediationProgress {
 	byDepartment: Record<string, { total: number; closed: number; onTime: number; overdue: number }>;
 }
 
+interface LlmCheckpointView {
+	id: string;
+	taskKind: "notice_extract" | "campaign_match" | "campaign_triage" | "campaign_report";
+	targetId: string;
+	status: string;
+	totalUnits: number;
+	completedUnits: number;
+	lastError: string | null;
+	attemptCount: number;
+	updatedAt: number;
+}
+
 interface DashboardData {
 	notices: Notice[];
 	campaigns: Campaign[];
@@ -149,6 +161,7 @@ interface DashboardData {
 	affectedSystems: number;
 	affectedSystemDetails: AffectedSystemDetail[];
 	remediationTasks: RemediationTaskDetail[];
+	llmCheckpoints: LlmCheckpointView[];
 }
 
 type KpiDetailKind = "notices" | "systems" | "remediation" | "agents";
@@ -175,9 +188,17 @@ const campaignStatusMeta: Record<string, { label: string; color: string }> = {
 
 const noticeParseMeta: Record<string, { label: string; color: string }> = {
 	pending: { label: "待解析", color: "default" },
+	pending_llm: { label: "大模型断联待续跑", color: "gold" },
 	parsed: { label: "已解析待确认", color: "warning" },
 	confirmed: { label: "已确认归档", color: "success" },
 	failed: { label: "解析失败", color: "error" },
+};
+
+const llmTaskKindLabels: Record<LlmCheckpointView["taskKind"], string> = {
+	notice_extract: "通知智能拆解",
+	campaign_match: "资产语义匹配",
+	campaign_triage: "误报/漏报复核",
+	campaign_report: "归档摘要生成",
 };
 
 const workflowSteps: Array<{
@@ -357,8 +378,10 @@ export function DashboardPage({
 		affectedSystems: 0,
 		affectedSystemDetails: [],
 		remediationTasks: [],
+		llmCheckpoints: [],
 	});
 	const [loading, setLoading] = useState(true);
+	const [resumingCheckpointId, setResumingCheckpointId] = useState<string>("");
 	const [error, setError] = useState("");
 	const [dismissedAlertSig, setDismissedAlertSig] = useState<string>(() =>
 		readDismissedCriticalAlert(currentUser?.username),
@@ -385,6 +408,7 @@ export function DashboardPage({
 				affectedSystems: summary.affectedSystems ?? 0,
 				affectedSystemDetails: summary.affectedSystemDetails ?? [],
 				remediationTasks: summary.remediationTasks ?? [],
+				llmCheckpoints: summary.llmCheckpoints ?? [],
 			});
 			setError("");
 		} catch (cause) {
@@ -645,6 +669,44 @@ export function DashboardPage({
 			</section>
 
 			{error && <Alert type="error" showIcon title="总览数据未能更新" description={error} />}
+			{data.llmCheckpoints.length > 0 && (
+				<Alert
+					type="warning"
+					showIcon
+					title={`检测到 ${data.llmCheckpoints.length} 项因大模型断联暂停的 AI 任务（已提交进度已落盘，恢复后续跑未完成单元）`}
+					description={
+						<Space orientation="vertical" size={6} style={{ width: "100%", marginTop: 4 }}>
+							{data.llmCheckpoints.slice(0, 5).map((cp) => (
+								<Space key={cp.id} wrap size={8}>
+									<Tag color="gold">{llmTaskKindLabels[cp.taskKind] ?? cp.taskKind}</Tag>
+									<Typography.Text>
+										进度 {cp.completedUnits}/{cp.totalUnits}
+										{cp.lastError ? ` · 断联原因：${cp.lastError}` : ""}
+									</Typography.Text>
+									<Button
+										size="small"
+										type="primary"
+										loading={resumingCheckpointId === cp.id}
+										onClick={async () => {
+											setResumingCheckpointId(cp.id);
+											try {
+												await postJson(`/api/llm/checkpoints/${encodeURIComponent(cp.id)}/resume`, {});
+												await refresh();
+											} catch (cause) {
+												setError(cause instanceof Error ? cause.message : "断点续跑失败");
+											} finally {
+												setResumingCheckpointId("");
+											}
+										}}
+									>
+										大模型恢复后一键续跑
+									</Button>
+								</Space>
+							))}
+						</Space>
+					}
+				/>
+			)}
 			{showOfflineAlertPopup &&
 				(() => {
 					const abnormalIds = new Set(abnormalAgentList.map((item) => item.id));

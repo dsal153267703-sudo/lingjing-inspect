@@ -17,7 +17,7 @@ import {
 } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DownloadActionCard, UploadDropzone } from "../components/FileTransferUI.js";
-import { apiBinary, apiJson, apiPages, downloadBlob, postJson } from "../lib/api.js";
+import { ApiError, apiBinary, apiJson, apiPages, downloadBlob, postJson } from "../lib/api.js";
 import {
 	ALL_SBOM_SCOPES,
 	ALL_SCOPE_OPTIONS,
@@ -79,6 +79,23 @@ interface Component {
 interface AgentStatus {
 	id: string;
 	online: boolean;
+}
+interface PendingInventorySbomJob {
+	reqId: string;
+	systemId: string;
+	agentId: string;
+	storageKey: string;
+}
+interface InventorySbomJobDetail {
+	job: { id: string; status: string; errorMessage: string | null };
+	businessCommitted: boolean;
+}
+export function inventorySbomJobOutcome(
+	detail: InventorySbomJobDetail,
+): "pending" | "completed" | "unproven" | "failed" {
+	if (detail.job.status === "completed") return detail.businessCommitted ? "completed" : "unproven";
+	if (detail.job.status === "failed" || detail.job.status === "cancelled_revoked") return "failed";
+	return "pending";
 }
 interface CampaignOption {
 	id: string;
@@ -159,6 +176,7 @@ export function InventoryPage({ currentUser }: { currentUser?: ConsoleUserSessio
 	const [assetDraft, setAssetDraft] = useState({ hostname: "", hostIp: "", agentId: "" });
 	const [collectAgent, setCollectAgent] = useState("");
 	const [collectScopes, setCollectScopes] = useState<string[]>([...ALL_SBOM_SCOPES]);
+	const [pendingSbomJob, setPendingSbomJob] = useState<PendingInventorySbomJob | null>(null);
 	const [lastSbomFile, setLastSbomFile] = useState<{ name: string; size: number } | null>(null);
 	const [assignSystem, setAssignSystem] = useState<BusinessSystem | null>(null);
 	const [assignComponents, setAssignComponents] = useState<Component[]>([]);
@@ -227,6 +245,104 @@ export function InventoryPage({ currentUser }: { currentUser?: ConsoleUserSessio
 	useEffect(() => {
 		void refresh("").catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "资产台账加载失败"));
 	}, [refresh]);
+
+	useEffect(() => {
+		if (!selected || typeof window === "undefined") return;
+		const storageKey = `inventory-sbom-pending:${currentUser?.username ?? "admin"}:${selected}`;
+		try {
+			const saved = window.sessionStorage.getItem(storageKey);
+			if (!saved) {
+				setPendingSbomJob(null);
+				return;
+			}
+			const parsed: unknown = JSON.parse(saved);
+			if (
+				parsed &&
+				typeof parsed === "object" &&
+				"reqId" in parsed &&
+				typeof parsed.reqId === "string" &&
+				/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(parsed.reqId) &&
+				"agentId" in parsed &&
+				typeof parsed.agentId === "string"
+			) {
+				setPendingSbomJob({ reqId: parsed.reqId, systemId: selected, agentId: parsed.agentId, storageKey });
+			}
+		} catch {
+			// Private browsing may disable session storage; the server-side task ledger remains authoritative.
+		}
+	}, [selected, currentUser?.username]);
+
+	useEffect(() => {
+		if (!pendingSbomJob) return;
+		let active = true;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let missingCount = 0;
+		let errorCount = 0;
+		const clearStoredRequest = () => {
+			try {
+				window.sessionStorage.removeItem(pendingSbomJob.storageKey);
+			} catch {
+				// The task status is still visible in the server-side job ledger.
+			}
+		};
+		const poll = async () => {
+			try {
+				const detail = await apiJson<InventorySbomJobDetail>(`/api/agent-jobs/${pendingSbomJob.reqId}`);
+				if (!active) return;
+				missingCount = 0;
+				errorCount = 0;
+				const outcome = inventorySbomJobOutcome(detail);
+				if (outcome === "completed") {
+					clearStoredRequest();
+					setPendingSbomJob(null);
+					if (selected === pendingSbomJob.systemId) {
+						await loadChildren(pendingSbomJob.systemId);
+						await loadIssues(campaignFilter);
+					}
+					if (active) setInfo(`检查端组件采集已完成，库存已刷新；任务号 ${pendingSbomJob.reqId}`);
+					return;
+				}
+				if (outcome === "unproven") {
+					setPendingSbomJob(null);
+					setError(`任务 ${pendingSbomJob.reqId} 的业务提交尚未证实，请管理员对账，不能视为采集成功`);
+					return;
+				}
+				if (outcome === "failed") {
+					clearStoredRequest();
+					setPendingSbomJob(null);
+					setError(
+						`检查端组件采集未完成（${detail.job.status}）：${detail.job.errorMessage ?? "请查看任务审计"}；任务号 ${pendingSbomJob.reqId}`,
+					);
+					return;
+				}
+			} catch (cause) {
+				if (!active) return;
+				if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+					clearStoredRequest();
+					setPendingSbomJob(null);
+					setError("当前账号已无权查看该采集任务，请联系管理员");
+					return;
+				}
+				if (cause instanceof ApiError && cause.status === 404) {
+					missingCount += 1;
+					if (missingCount >= 5) {
+						setPendingSbomJob(null);
+						setError(`任务 ${pendingSbomJob.reqId} 尚未确认入队，请用原参数重试；不会生成新任务号`);
+						return;
+					}
+				} else {
+					errorCount += 1;
+					if (errorCount === 5) setError(`任务 ${pendingSbomJob.reqId} 查询暂时断联，后台任务仍保留`);
+				}
+			}
+			timer = setTimeout(poll, 2_000);
+		};
+		timer = setTimeout(poll, 400);
+		return () => {
+			active = false;
+			if (timer) clearTimeout(timer);
+		};
+	}, [pendingSbomJob, selected, campaignFilter, loadChildren, loadIssues]);
 
 	const summaryBySystem = useMemo(
 		() => new Map(issueReport.systems.map((entry) => [entry.system.id, entry])),
@@ -387,19 +503,43 @@ export function InventoryPage({ currentUser }: { currentUser?: ConsoleUserSessio
 	async function collectSbom(): Promise<void> {
 		if (!selected) return;
 		await act(async () => {
-			if (!collectAgent) throw new Error("请先选择已关联的在线检查端");
-			if (!agents.some((agent) => agent.id === collectAgent && agent.online)) throw new Error("该检查端当前不在线");
+			if (!collectAgent) throw new Error("请先选择已关联的检查端");
 			if (!collectScopes.length) throw new Error("至少选择一个采集范围");
-			const result = await postJson<{ components: Component[] }>(
+			if (!globalThis.crypto?.randomUUID) throw new Error("浏览器安全随机数不可用，无法保证任务重试幂等");
+			const storageKey = `inventory-sbom-pending:${currentUser?.username ?? "admin"}:${selected}`;
+			const payload = JSON.stringify({ systemId: selected, agentId: collectAgent, scopes: collectScopes });
+			let requestId: string = globalThis.crypto.randomUUID();
+			try {
+				const prior = window.sessionStorage.getItem(storageKey);
+				if (prior) {
+					const saved: unknown = JSON.parse(prior);
+					if (
+						saved &&
+						typeof saved === "object" &&
+						"payload" in saved &&
+						saved.payload === payload &&
+						"reqId" in saved &&
+						typeof saved.reqId === "string" &&
+						/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(saved.reqId)
+					)
+						requestId = saved.reqId;
+				}
+				window.sessionStorage.setItem(storageKey, JSON.stringify({ payload, agentId: collectAgent, reqId: requestId }));
+			} catch {
+				// Without browser storage, this tab still uses one requestId and the server enforces payload identity.
+			}
+			const result = await postJson<{ reqId: string; status: string; queued: boolean; jobUrl: string }>(
 				`/api/inventory/systems/${encodeURIComponent(selected)}/sbom/collect`,
 				{
 					agentId: collectAgent,
 					scopes: collectScopes,
+					requestId,
 				},
 			);
-			await loadChildren(selected);
-			await loadIssues(campaignFilter);
-			setInfo(`已从检查端采集 ${result.components.length} 个组件`);
+			if (result.reqId !== requestId || result.jobUrl !== `/api/agent-jobs/${requestId}`)
+				throw new Error("管理端返回的采集任务标识不一致，不能确认已入队");
+			setPendingSbomJob({ reqId: requestId, systemId: selected, agentId: collectAgent, storageKey });
+			setInfo("");
 		});
 	}
 	async function openAssignModal(system: BusinessSystem): Promise<void> {
@@ -894,15 +1034,14 @@ export function InventoryPage({ currentUser }: { currentUser?: ConsoleUserSessio
 										<Select
 											aria-label="采集终端"
 											style={{ minWidth: 230 }}
-											placeholder="选择已绑定在线终端"
+											placeholder="选择已绑定终端（离线可排队）"
 											value={collectAgent || null}
 											onChange={(value: string) => setCollectAgent(value)}
 											options={assets
 												.filter((asset) => asset.agentId)
 												.map((asset) => ({
 													value: asset.agentId ?? "",
-													label: `${asset.hostname || asset.hostIp} · ${asset.agentId}`,
-													disabled: !agents.some((agent) => agent.id === asset.agentId && agent.online),
+													label: `${asset.hostname || asset.hostIp} · ${asset.agentId}${agents.some((agent) => agent.id === asset.agentId && agent.online) ? "" : " · 离线待排队"}`,
 												}))}
 										/>
 										<Checkbox.Group
@@ -911,10 +1050,23 @@ export function InventoryPage({ currentUser }: { currentUser?: ConsoleUserSessio
 											onChange={(values) => setCollectScopes(values.map(String))}
 											options={scopes}
 										/>
-										<Button type="primary" ghost loading={busy} onClick={() => void collectSbom()}>
+										<Button
+											type="primary"
+											ghost
+											loading={busy}
+											disabled={pendingSbomJob !== null}
+											onClick={() => void collectSbom()}
+										>
 											实时采集组件
 										</Button>
 									</Space>
+									{pendingSbomJob && pendingSbomJob.systemId === current.id ? (
+										<Alert
+											type="info"
+											showIcon
+											title={`检查端采集已入队或执行中；任务号 ${pendingSbomJob.reqId}。仅收到库存提交确认后才显示成功。`}
+										/>
+									) : null}
 								</>
 							)}
 							<Table

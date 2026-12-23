@@ -4,13 +4,38 @@ import "strings"
 
 // RunningProcess describes a bounded read-only snapshot of a local process used
 // to locate installed middlewares, runtimes, and application directories without
-// relying solely on OS package managers.
+// relying solely on OS package managers and without ever stopping or injecting
+// into the target process.
 type RunningProcess struct {
-	PID     int
-	Name    string
-	ExePath string
-	WorkDir string
-	Args    []string
+	PID         int
+	StartMarker string
+	Name        string
+	ExePath     string
+	WorkDir     string
+	Args        []string
+	Env         map[string]string
+	MappedFiles []string
+}
+
+// IsRuntimeFrameworkProcess returns true when the process name corresponds to an
+// application runtime, web server, database, or middleware whose command line,
+// mapped libraries, or runtime-home environment variables should be inspected
+// read-only for zero-downtime framework version discovery.
+func IsRuntimeFrameworkProcess(name string) bool {
+	lower := strings.ToLower(name)
+	for _, token := range []string{
+		"java", "node", "python", "uvicorn", "gunicorn", "celery",
+		"dotnet", "w3wp", "iisexpress", "kestrel", "php", "ruby", "puma", "unicorn",
+		"nginx", "openresty", "httpd", "apache", "caddy", "traefik", "envoy",
+		"redis", "mysqld", "mariadbd", "postgres", "mongod",
+		"tomcat", "nacos", "jetty", "weblogic", "tongweb",
+		"bun", "deno", "pm2", "spring",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
 }
 
 // SplitWindowsCommandLine tokenizes a Windows command line string into argv

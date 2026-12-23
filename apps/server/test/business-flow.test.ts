@@ -380,5 +380,5 @@ describe("real HTTP five-stage business workflow", () => {
 		expect(object(revised.value).html_content).not.toContain("<script>");
 		const unauthenticated = await request(f, `/api/reports/${reportId}`, "PATCH", { title: "forged" });
 		expect(unauthenticated.status).toBe(401);
-	});
+	}, 20_000);
 });

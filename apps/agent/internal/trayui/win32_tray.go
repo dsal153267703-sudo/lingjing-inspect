@@ -272,7 +272,7 @@ func (s *uiState) applyStatus() {
 		setText(s.valConn, "未连接本地检查服务（请确认 SentinelGuard 已启动）")
 		setText(s.valGuard, "待检测 · 本地命名管道未响应")
 		setText(s.valGrant, "常规受保护模式")
-		setText(s.valVersion, "v1.1.0（只读合规引擎）")
+		setText(s.valVersion, "v1.2.0（只读合规引擎）")
 		return
 	}
 	identity := resp.AgentID
@@ -299,7 +299,7 @@ func (s *uiState) applyStatus() {
 	}
 	ver := resp.Version
 	if ver == "" {
-		ver = "1.1.0"
+		ver = "1.2.0"
 	}
 	setText(s.valVersion, fmt.Sprintf("v%s  ·  本地管道安全隔离（仅白名单只读检查）", ver))
 }
@@ -700,7 +700,7 @@ func RunWithOptions(ctx context.Context, address string, showImmediately bool) e
 	s.valGrant = child(0, "STATIC", "受保护运行中", scale(116), scale(202), scale(414), scale(20), window, 0, wsChild|wsVisible, s.fontBody)
 
 	child(0, "STATIC", "客户端版：", scale(32), scale(224), scale(82), scale(20), window, 0, wsChild|wsVisible, s.fontBody)
-	s.valVersion = child(0, "STATIC", "v1.1.0", scale(116), scale(224), scale(414), scale(20), window, 0, wsChild|wsVisible, s.fontBody)
+	s.valVersion = child(0, "STATIC", "v1.2.0", scale(116), scale(224), scale(414), scale(20), window, 0, wsChild|wsVisible, s.fontBody)
 
 	// Authorized exit card controls (DPI-scaled)
 	child(0, "STATIC", "8 位退出码：", scale(32), scale(300), scale(86), scale(24), window, 0, wsChild|wsVisible, s.fontBody)

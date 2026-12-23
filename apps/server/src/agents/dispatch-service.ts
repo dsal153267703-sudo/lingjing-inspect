@@ -15,7 +15,8 @@ import {
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import type { AgentRequestResult, ProbeKey } from "../endpoint/agent-gateway.js";
+import type { AgentJobContext, AgentRequestResult, ProbeKey } from "../endpoint/agent-gateway.js";
+import type { AgentJob, AgentJobStore } from "../endpoint/agent-job-store.js";
 import { ALL_SBOM_SCOPES } from "../endpoint/agent-protocol.js";
 import { type ImOutcome, sendImNotification } from "../im/notify-app.js";
 import { type ImRecipient, privateEndpointUrl } from "../im/notify-webhook.js";
@@ -37,13 +38,37 @@ import {
 	type ProbeParams,
 	validateProbeSpec,
 } from "./probe-compiler.js";
-import { type AffectedProduct, ingestAgentSbom, matchCampaign } from "./sbom-matcher.js";
+import {
+	type AffectedProduct,
+	ingestAgentSbom,
+	ingestAgentSbomPayload,
+	matchCampaign,
+	type SemanticMatcher,
+	sourcesForAgentScopes,
+} from "./sbom-matcher.js";
 
 type Inspection = ReturnType<typeof createInspectionStore>;
 type Inventory = ReturnType<typeof createInventoryStore>;
+const NO_APPROVED_PROBE_SUMMARY =
+	"UNASSESSED_NO_APPROVED_PROBE:排查项未匹配到获批只读探针，未向终端下发命令，需人工核查";
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const evidenceIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const mediaTypes = new Set(["image/png", "image/jpeg", "text/plain", "application/pdf"]);
+const allowedSbomScopes = new Set<string>(ALL_SBOM_SCOPES);
+function storedSbomScopes(payloadJson: string): string[] {
+	const parsed: unknown = JSON.parse(payloadJson);
+	if (
+		!parsed ||
+		typeof parsed !== "object" ||
+		!("scopes" in parsed) ||
+		!Array.isArray(parsed.scopes) ||
+		parsed.scopes.length === 0 ||
+		!parsed.scopes.every((scope): scope is string => typeof scope === "string" && allowedSbomScopes.has(scope))
+	) {
+		throw new Error("Durable SBOM job has invalid scopes");
+	}
+	return parsed.scopes;
+}
 const answerSchema = z.strictObject({
 	checklistItemId: z.string().min(1).max(160),
 	verdict: z.enum(["hit", "clear", "na"]),
@@ -59,12 +84,26 @@ export interface DispatchAgentPort {
 		probeKey: ProbeKey,
 		params: Record<string, string | number | boolean | null>,
 		timeoutMs?: number,
+		jobContext?: AgentJobContext,
 	): Promise<AgentRequestResult>;
 	collectSbom(
 		agentId: string,
 		scopes: Array<(typeof ALL_SBOM_SCOPES)[number]>,
 		timeoutMs?: number,
+		jobContext?: AgentJobContext,
 	): Promise<AgentRequestResult>;
+	enqueueOfflineJob?: (
+		agentId: string,
+		input:
+			| { jobType: "sbom_collect"; scopes: Array<(typeof ALL_SBOM_SCOPES)[number]>; timeoutMs?: number }
+			| {
+					jobType: "readonly_probe";
+					probeKey: ProbeKey;
+					params: Record<string, string | number | boolean | null>;
+					timeoutMs?: number;
+			  },
+		jobContext?: Omit<AgentJobContext, "durable">,
+	) => AgentJob | null;
 }
 export interface DispatchOptions {
 	db: DatabaseSync;
@@ -73,6 +112,9 @@ export interface DispatchOptions {
 	dataDir: string;
 	fillBaseUrl: string | (() => string);
 	agent?: DispatchAgentPort;
+	jobStore?: AgentJobStore;
+	/** Optional semantic matcher, normally orchestrated by the higher-level campaign workflow. */
+	semanticMatcher?: SemanticMatcher;
 	notify?: (
 		message: { title: string; markdown: string; actionUrl: string },
 		recipient: ImRecipient,
@@ -96,7 +138,7 @@ export interface EvidenceFile {
 export interface AutoInspectItemOutcome {
 	checklistItemId: string;
 	title: string;
-	probeKey: ProbeKey;
+	probeKey: ProbeKey | null;
 	probeParams: ProbeParams;
 	verdict: "hit" | "clear" | "na" | "error";
 	summary: string;
@@ -397,6 +439,62 @@ export class DispatchService {
 		if (!campaign.notice_id) return [];
 		return parseNoticeAffectedProducts(this.#inspection.notices.get(campaign.notice_id));
 	}
+	#remainingSbomSources(job: AgentJob, scopes: readonly string[]): Set<string> {
+		const remaining = sourcesForAgentScopes(scopes);
+		const uncertain = this.#db
+			.prepare(`SELECT id FROM agent_jobs
+				WHERE agent_id = ? AND system_id = ? AND job_type = 'sbom_collect'
+				AND business_committed_at = 0
+				AND NOT (status = 'queued' AND attempt_count = 0 AND completed_at IS NULL)
+				AND (created_at > ? OR (created_at = ? AND id > ?))
+				UNION ALL SELECT id FROM agent_job_tombstones
+				WHERE agent_id = ? AND system_id = ? AND job_type = 'sbom_collect'
+				AND prior_business_committed_at = 0
+				AND (created_at > ? OR (created_at = ? AND id > ?)) LIMIT 1`)
+			.get(
+				job.agent_id,
+				job.system_id,
+				job.created_at,
+				job.created_at,
+				job.id,
+				job.agent_id,
+				job.system_id,
+				job.created_at,
+				job.created_at,
+				job.id,
+			) as { id: string } | undefined;
+		if (uncertain) throw new Error("Newer SBOM business commit is unproven; old replay deferred for recovery");
+		const newer = this.#db
+			.prepare(`SELECT payload_json AS payloadJson, payload_sha256 AS payloadSha256 FROM agent_jobs
+			WHERE agent_id = ? AND system_id = ? AND job_type = 'sbom_collect'
+			AND status = 'completed' AND business_committed_at > 0 AND result_sha256 != ''
+			AND (created_at > ? OR (created_at = ? AND id > ?))
+			UNION ALL SELECT payload_json AS payloadJson, payload_sha256 AS payloadSha256 FROM agent_job_tombstones
+			WHERE agent_id = ? AND system_id = ? AND job_type = 'sbom_collect'
+			AND prior_status = 'completed' AND prior_business_committed_at > 0 AND prior_result_sha256 != ''
+			AND (created_at > ? OR (created_at = ? AND id > ?))`)
+			.all(
+				job.agent_id,
+				job.system_id,
+				job.created_at,
+				job.created_at,
+				job.id,
+				job.agent_id,
+				job.system_id,
+				job.created_at,
+				job.created_at,
+				job.id,
+			) as Array<{
+			payloadJson: string;
+			payloadSha256: string;
+		}>;
+		for (const newerJob of newer) {
+			if (createHash("sha256").update(newerJob.payloadJson, "utf8").digest("hex") !== newerJob.payloadSha256)
+				throw new Error("Newer SBOM job payload integrity is unproven; old replay deferred");
+			for (const source of sourcesForAgentScopes(storedSbomScopes(newerJob.payloadJson))) remaining.delete(source);
+		}
+		return remaining;
+	}
 	#upsertAgentAutoResult(input: {
 		campaignId: string;
 		dispatchId: string;
@@ -404,45 +502,80 @@ export class DispatchService {
 		checklistItemId: string;
 		verdict: "hit" | "clear" | "na" | "error";
 		evidenceText: string;
+		job?: AgentJob;
 	}): InspectionResult {
 		const now = Date.now();
 		const existingRow = this.#db
 			.prepare(
-				"SELECT id FROM inspection_results WHERE campaign_id = ? AND system_id = ? AND checklist_item_id = ? AND source_type = 'agent_auto' ORDER BY updated_at DESC LIMIT 1",
+				"SELECT id, agent_job_created_at AS jobCreatedAt, agent_job_req_id AS jobReqId FROM inspection_results WHERE campaign_id = ? AND system_id = ? AND checklist_item_id = ? AND source_type = 'agent_auto' ORDER BY updated_at DESC LIMIT 1",
 			)
-			.get(input.campaignId, input.systemId, input.checklistItemId) as { id: string } | undefined;
+			.get(input.campaignId, input.systemId, input.checklistItemId) as
+			| { id: string; jobCreatedAt: number; jobReqId: string | null }
+			| undefined;
 		const existing = existingRow ? this.#inspection.results.get(existingRow.id) : undefined;
-		if (existing) {
-			return (
-				this.#inspection.results.update(existing.id, {
+		if (existing && input.job && existingRow && (!existingRow.jobReqId || existingRow.jobCreatedAt <= 0)) {
+			throw new Error("Legacy Agent result lacks reqId/order provenance; manual reconciliation required");
+		}
+		if (
+			existing &&
+			input.job &&
+			existingRow &&
+			(existingRow.jobCreatedAt > input.job.created_at ||
+				(existingRow.jobCreatedAt === input.job.created_at && (existingRow.jobReqId ?? "") > input.job.id))
+		) {
+			return existing;
+		}
+		const persist = (): InspectionResult => {
+			let persisted: InspectionResult;
+			if (existing) {
+				persisted =
+					this.#inspection.results.update(existing.id, {
+						dispatch_id: input.dispatchId,
+						verdict: input.verdict,
+						evidence_text: input.evidenceText,
+						ai_triage_flag: "pending",
+						ai_triage_reason: "",
+						ai_triage_confidence: 0,
+						updated_at: now,
+					}) ?? existing;
+			} else {
+				persisted = this.#inspection.results.create({
+					id: randomUUID(),
+					campaign_id: input.campaignId,
 					dispatch_id: input.dispatchId,
+					system_id: input.systemId,
+					checklist_item_id: input.checklistItemId,
+					source_type: "agent_auto",
 					verdict: input.verdict,
 					evidence_text: input.evidenceText,
+					evidence_files: "[]",
 					ai_triage_flag: "pending",
 					ai_triage_reason: "",
 					ai_triage_confidence: 0,
+					human_verdict: null,
+					human_reviewer: null,
+					created_at: now,
 					updated_at: now,
-				}) ?? existing
-			);
+				});
+			}
+			if (input.job) {
+				this.#db
+					.prepare("UPDATE inspection_results SET agent_job_req_id = ?, agent_job_created_at = ? WHERE id = ?")
+					.run(input.job.id, input.job.created_at, persisted.id);
+			}
+			return persisted;
+		};
+		if (!input.job) return persist();
+		this.#db.exec("SAVEPOINT agent_auto_result_receipt");
+		try {
+			const row = persist();
+			this.#db.exec("RELEASE agent_auto_result_receipt");
+			return row;
+		} catch (error) {
+			this.#db.exec("ROLLBACK TO agent_auto_result_receipt");
+			this.#db.exec("RELEASE agent_auto_result_receipt");
+			throw error;
 		}
-		return this.#inspection.results.create({
-			id: randomUUID(),
-			campaign_id: input.campaignId,
-			dispatch_id: input.dispatchId,
-			system_id: input.systemId,
-			checklist_item_id: input.checklistItemId,
-			source_type: "agent_auto",
-			verdict: input.verdict,
-			evidence_text: input.evidenceText,
-			evidence_files: "[]",
-			ai_triage_flag: "pending",
-			ai_triage_reason: "",
-			ai_triage_confidence: 0,
-			human_verdict: null,
-			human_reviewer: null,
-			created_at: now,
-			updated_at: now,
-		});
 	}
 	async autoInspectCampaign(input: {
 		campaignId: string;
@@ -453,6 +586,7 @@ export class DispatchService {
 		assertCanContinue?: (systemId: string, agentId: string) => void;
 		assertCanMatchSystem?: (systemId: string) => void;
 		refreshInventory?: boolean;
+		requestedBy?: string;
 	}): Promise<AutoInspectCampaignReport> {
 		input.assertCanStart?.();
 		const campaign = this.#inspection.campaigns.get(input.campaignId);
@@ -490,6 +624,7 @@ export class DispatchService {
 		// Compile executable probe plan for every checklist item (using stored params or compiling on the fly)
 		const checklist = allChecklist(this.#inspection, campaign.id);
 		const executableItems: Array<{ item: ChecklistItem; probeKey: ProbeKey; probeParams: ProbeParams }> = [];
+		const uncompiledItems: ChecklistItem[] = [];
 		for (const item of checklist) {
 			const existingParams = approvedProbeParams(item);
 			if (existingParams && item.probe_key) {
@@ -506,6 +641,8 @@ export class DispatchService {
 					probe_params_json: JSON.stringify(compiled.probeParams),
 				});
 				executableItems.push({ item, probeKey: compiled.probeKey, probeParams: compiled.probeParams });
+			} else {
+				uncompiledItems.push(item);
 			}
 		}
 
@@ -532,6 +669,98 @@ export class DispatchService {
 
 			if (!onlineAgent || !this.#options.agent) {
 				offlineSystems += 1;
+				// If a bound Agent exists and durable queuing is available, enqueue its SBOM & probe jobs
+				// so the moment the host reconnects, every check executes and syncs with zero error!
+				if (boundAgent && this.#options.agent?.enqueueOfflineJob && this.#options.jobStore) {
+					input.assertCanContinue?.(system.id, boundAgent);
+					const owners = this.#inventory.listOwners(system.id, { limit: 200 });
+					const primaryOwner = owners.find((o) => o.role === "primary") ?? owners[0] ?? null;
+					const now = Date.now();
+					let offlineDispatch = existingDispatches.get(system.id);
+					if (!offlineDispatch) {
+						const syntheticToken = randomBytes(32).toString("base64url");
+						offlineDispatch = this.#inspection.dispatches.create({
+							id: randomUUID(),
+							campaign_id: campaign.id,
+							system_id: system.id,
+							owner_id: primaryOwner?.id ?? null,
+							agent_id: boundAgent,
+							fill_token_hash: hashFillToken(syntheticToken),
+							dispatch_channel: "agent_only",
+							im_status: "skipped_offline",
+							im_error: null,
+							agent_job_status: "queued",
+							fill_status: "pending",
+							sent_at: now,
+							submitted_at: null,
+							deadline_at: campaign.deadline_at,
+						});
+						existingDispatches.set(system.id, offlineDispatch);
+					} else {
+						offlineDispatch =
+							this.#inspection.dispatches.update(offlineDispatch.id, {
+								agent_id: boundAgent,
+								agent_job_status: "queued",
+							}) ?? offlineDispatch;
+					}
+					if (input.refreshInventory !== false) {
+						this.#options.agent.enqueueOfflineJob(
+							boundAgent,
+							{ jobType: "sbom_collect", scopes: [...ALL_SBOM_SCOPES] },
+							{
+								campaignId: campaign.id,
+								systemId: system.id,
+								dispatchId: offlineDispatch.id,
+								...(input.requestedBy ? { requestedBy: input.requestedBy } : {}),
+							},
+						);
+					}
+					for (const entry of executableItems) {
+						const probeTimeoutMs =
+							entry.probeKey === "file_indicator_check" ||
+							entry.probeKey === "config_audit" ||
+							entry.probeKey === "software_inventory_search"
+								? 90_000
+								: 30_000;
+						this.#options.agent.enqueueOfflineJob(
+							boundAgent,
+							{
+								jobType: "readonly_probe",
+								probeKey: entry.probeKey,
+								params: entry.probeParams,
+								timeoutMs: probeTimeoutMs,
+							},
+							{
+								campaignId: campaign.id,
+								systemId: system.id,
+								dispatchId: offlineDispatch.id,
+								checklistItemId: entry.item.id,
+								...(input.requestedBy ? { requestedBy: input.requestedBy } : {}),
+							},
+						);
+					}
+					for (const item of uncompiledItems) {
+						input.assertCanContinue?.(system.id, boundAgent);
+						this.#upsertAgentAutoResult({
+							campaignId: campaign.id,
+							dispatchId: offlineDispatch.id,
+							systemId: system.id,
+							checklistItemId: item.id,
+							verdict: "na",
+							evidenceText: NO_APPROVED_PROBE_SUMMARY,
+						});
+					}
+				}
+				const uncompiledOutcomes: AutoInspectItemOutcome[] = uncompiledItems.map((item) => ({
+					checklistItemId: item.id,
+					title: item.title,
+					probeKey: null,
+					probeParams: {},
+					verdict: "na",
+					summary: NO_APPROVED_PROBE_SUMMARY,
+				}));
+				totalChecks += uncompiledOutcomes.length;
+				unassessedCount += uncompiledOutcomes.length;
 				details.push({
 					systemId: system.id,
 					systemName: system.name,
@@ -541,9 +770,9 @@ export class DispatchService {
 					sbomCount: 0,
 					nonCompliantCount: 0,
 					compliantCount: 0,
-					unassessedCount: 0,
+					unassessedCount: uncompiledOutcomes.length,
 					errorCount: 0,
-					items: [],
+					items: uncompiledOutcomes,
 				});
 				continue;
 			}
@@ -604,12 +833,22 @@ export class DispatchService {
 						gateway: this.#options.agent,
 						inventory: this.#inventory,
 						...(input.assertCanContinue ? { authorize: assertAuthorized } : {}),
+						...(this.#options.jobStore
+							? {
+									jobContext: {
+										campaignId: campaign.id,
+										dispatchId: dispatchRow.id,
+										...(input.requestedBy ? { requestedBy: input.requestedBy } : {}),
+										durable: true,
+									},
+								}
+							: {}),
 					});
 					sbomRefreshed = true;
 					sbomCount = collected.length;
 					anySbomRefreshed = true;
 				} catch {
-					// Non-fatal: continue executing declarative probes even if bulk SBOM refresh timed out
+					// Non-fatal: if Agent disconnected mid-SBOM, durable joboutbox flushes on reconnect
 				}
 				// A revoked session must not turn a failed/stalled SBOM call into later
 				// probe dispatch or result persistence.
@@ -623,11 +862,34 @@ export class DispatchService {
 			let sysClear = 0;
 			let sysNa = 0;
 			let sysErr = 0;
+			for (const item of uncompiledItems) {
+				assertAuthorized();
+				this.#upsertAgentAutoResult({
+					campaignId: campaign.id,
+					dispatchId: dispatchRow.id,
+					systemId: system.id,
+					checklistItemId: item.id,
+					verdict: "na",
+					evidenceText: NO_APPROVED_PROBE_SUMMARY,
+				});
+				itemOutcomes.push({
+					checklistItemId: item.id,
+					title: item.title,
+					probeKey: null,
+					probeParams: {},
+					verdict: "na",
+					summary: NO_APPROVED_PROBE_SUMMARY,
+				});
+				sysNa += 1;
+				unassessedCount += 1;
+				totalChecks += 1;
+			}
 
 			for (const entry of executableItems) {
 				assertAuthorized();
 				totalChecks += 1;
 				let probeResult: AgentRequestResult;
+				const probeReqId = this.#options.jobStore ? randomUUID() : null;
 				try {
 					const probeTimeoutMs =
 						entry.probeKey === "file_indicator_check" ||
@@ -640,23 +902,43 @@ export class DispatchService {
 						entry.probeKey,
 						entry.probeParams,
 						probeTimeoutMs,
+						this.#options.jobStore
+							? {
+									...(probeReqId ? { reqId: probeReqId } : {}),
+									campaignId: campaign.id,
+									systemId: system.id,
+									dispatchId: dispatchRow.id,
+									checklistItemId: entry.item.id,
+									...(input.requestedBy ? { requestedBy: input.requestedBy } : {}),
+									durable: true,
+								}
+							: undefined,
 					);
 				} catch {
 					probeResult = { ok: false, error: "Agent probe unavailable" };
 				}
 				assertAuthorized();
+				const committedJob = probeReqId ? this.#options.jobStore?.get(probeReqId) : undefined;
+				const resultAlreadyPersisted = Boolean(
+					committedJob &&
+						committedJob.business_committed_at > 0 &&
+						(committedJob.status === "completed" || committedJob.status === "failed"),
+				);
+				const pendingReplay = committedJob?.status === "queued" || committedJob?.status === "dispatched";
 				if (!probeResult.ok) {
 					sysErr += 1;
 					errorCount += 1;
 					const safeErr = stripAnsiAndUnsafeControls(probeResult.error).slice(0, 2048);
-					this.#upsertAgentAutoResult({
-						campaignId: campaign.id,
-						dispatchId: dispatchRow.id,
-						systemId: system.id,
-						checklistItemId: entry.item.id,
-						verdict: "error",
-						evidenceText: safeErr,
-					});
+					if (!resultAlreadyPersisted && !pendingReplay) {
+						this.#upsertAgentAutoResult({
+							campaignId: campaign.id,
+							dispatchId: dispatchRow.id,
+							systemId: system.id,
+							checklistItemId: entry.item.id,
+							verdict: "error",
+							evidenceText: safeErr,
+						});
+					}
 					itemOutcomes.push({
 						checklistItemId: entry.item.id,
 						title: entry.item.title,
@@ -690,14 +972,16 @@ export class DispatchService {
 					sysNa += 1;
 					unassessedCount += 1;
 				}
-				this.#upsertAgentAutoResult({
-					campaignId: campaign.id,
-					dispatchId: dispatchRow.id,
-					systemId: system.id,
-					checklistItemId: entry.item.id,
-					verdict: evaluation.verdict,
-					evidenceText: evaluation.summary.slice(0, 64 * 1024),
-				});
+				if (!resultAlreadyPersisted) {
+					this.#upsertAgentAutoResult({
+						campaignId: campaign.id,
+						dispatchId: dispatchRow.id,
+						systemId: system.id,
+						checklistItemId: entry.item.id,
+						verdict: evaluation.verdict,
+						evidenceText: evaluation.summary.slice(0, 64 * 1024),
+					});
+				}
 				itemOutcomes.push({
 					checklistItemId: entry.item.id,
 					title: entry.item.title,
@@ -708,8 +992,9 @@ export class DispatchService {
 				});
 			}
 
+			const hasPendingReplay = Boolean(this.#options.jobStore?.hasPendingForDispatch(dispatchRow.id));
 			this.#inspection.dispatches.update(dispatchRow.id, {
-				agent_job_status: sysErr > 0 ? "failed" : "done",
+				agent_job_status: hasPendingReplay ? "queued" : sysErr > 0 ? "failed" : "done",
 			});
 			// Promote live probe hits into impact_matches so newly found Fat JAR / config / port risks appear immediately in Step 3
 			if (sysHit > 0) {
@@ -789,6 +1074,7 @@ export class DispatchService {
 	async createAndSend(input: {
 		campaignId: string;
 		systemId: string;
+		requestedBy?: string;
 		ownerId?: string;
 		agentId?: string;
 		canUseAgent?: (agentId: string) => boolean;
@@ -911,6 +1197,9 @@ export class DispatchService {
 			for (const { item, probeKey, params } of probeItems) {
 				assertCanContinue();
 				let result: AgentRequestResult;
+				if (this.#options.jobStore && !input.requestedBy)
+					throw new Error("Durable dispatch probe requires a recorded requester");
+				const probeReqId = this.#options.jobStore ? randomUUID() : null;
 				try {
 					const recheckTimeoutMs =
 						probeKey === "file_indicator_check" ||
@@ -918,11 +1207,33 @@ export class DispatchService {
 						probeKey === "software_inventory_search"
 							? 90_000
 							: 30_000;
-					result = await this.#options.agent.executeReadOnly(selectedAgent, probeKey, params, recheckTimeoutMs);
+					result = probeReqId
+						? await this.#options.agent.executeReadOnly(selectedAgent, probeKey, params, recheckTimeoutMs, {
+								reqId: probeReqId,
+								campaignId: campaign.id,
+								systemId: system.id,
+								dispatchId: dispatch.id,
+								checklistItemId: item.id,
+								requestedBy: input.requestedBy ?? "",
+								durable: true,
+							})
+						: await this.#options.agent.executeReadOnly(selectedAgent, probeKey, params, recheckTimeoutMs);
 				} catch {
 					result = { ok: false, error: "Agent probe unavailable" };
 				}
 				assertCanContinue();
+				const committedJob = probeReqId ? this.#options.jobStore?.get(probeReqId) : undefined;
+				if (
+					committedJob?.business_committed_at &&
+					(committedJob.status === "completed" || committedJob.status === "failed")
+				) {
+					if (committedJob.status === "failed") failed = true;
+					continue;
+				}
+				if (committedJob && (committedJob.status === "queued" || committedJob.status === "dispatched")) {
+					// No business result exists yet. The same reqId remains replayable.
+					continue;
+				}
 				if (!result.ok) {
 					failed = true;
 					this.#upsertAgentAutoResult({
@@ -952,7 +1263,13 @@ export class DispatchService {
 					evidenceText: evaluation.summary.slice(0, 64 * 1024),
 				});
 			}
-			this.#inspection.dispatches.update(dispatch.id, { agent_job_status: failed ? "failed" : "done" });
+			this.#inspection.dispatches.update(dispatch.id, {
+				agent_job_status: this.#options.jobStore?.hasPendingForDispatch(dispatch.id)
+					? "queued"
+					: failed
+						? "failed"
+						: "done",
+			});
 		}
 		return {
 			dispatch: this.#inspection.dispatches.get(dispatch.id) ?? dispatch,
@@ -960,5 +1277,172 @@ export class DispatchService {
 			queued: outcome.queued || !!outcome.error,
 			fillUrl,
 		};
+	}
+	/**
+	 * Idempotently commit a durable job result returned after an Agent reconnects (zero-error sync).
+	 * Handles both SBOM refreshes and read-only probe evaluations identically to live execution.
+	 */
+	async applyDurableJobResult(
+		job: AgentJob,
+		result: AgentRequestResult & { sha256: string },
+		guard: {
+			assertAuthorized?: () => void;
+			commitInventoryStage?: () => void;
+			onInventoryCommitted?: () => void;
+		} = {},
+	): Promise<void> {
+		guard.assertAuthorized?.();
+		if (job.job_type === "sbom_collect") {
+			if (!job.system_id) throw new Error("Durable SBOM job has no bound business system");
+			if (!result.ok) return;
+			const scopes = storedSbomScopes(job.payload_json);
+			const remainingSources = this.#remainingSbomSources(job, scopes);
+			if (remainingSources.size === 0) return;
+			guard.assertAuthorized?.();
+			ingestAgentSbomPayload({
+				inventory: this.#inventory,
+				systemId: job.system_id,
+				agentId: job.agent_id,
+				scopes,
+				data: result.data,
+				allowedSources: remainingSources,
+				beforeInventoryCommit: () => {
+					guard.assertAuthorized?.();
+					guard.commitInventoryStage?.();
+				},
+			});
+			guard.onInventoryCommitted?.();
+			guard.assertAuthorized?.();
+			if (job.campaign_id) {
+				const campaign = this.#inspection.campaigns.get(job.campaign_id);
+				const affectedProducts = campaign ? this.#noticeAffectedProducts(campaign) : [];
+				if (campaign && affectedProducts.length > 0) {
+					const superseded = new Error("Newer SBOM committed while older matching was pending");
+					try {
+						guard.assertAuthorized?.();
+						await matchCampaign({
+							campaignId: campaign.id,
+							products: affectedProducts,
+							scopeDescription: campaign.scope_summary,
+							inventory: this.#inventory,
+							inspection: this.#inspection,
+							allowedSystemIds: new Set([job.system_id]),
+							...(this.#options.semanticMatcher ? { semantic: this.#options.semanticMatcher } : {}),
+							authorizeSystem: () => {
+								guard.assertAuthorized?.();
+								const latest = this.#remainingSbomSources(job, scopes);
+								if (
+									latest.size !== remainingSources.size ||
+									[...remainingSources].some((source) => !latest.has(source))
+								)
+									throw superseded;
+							},
+						});
+						guard.assertAuthorized?.();
+					} catch (error) {
+						if (error !== superseded) throw error;
+					}
+				}
+			}
+		} else if (job.job_type === "readonly_probe") {
+			guard.assertAuthorized?.();
+			if (!job.campaign_id && !job.system_id && !job.dispatch_id && !job.checklist_item_id) return;
+			if (!job.campaign_id || !job.system_id || !job.dispatch_id || !job.checklist_item_id)
+				throw new Error("Durable probe job is missing its business result binding");
+			const campaign = this.#inspection.campaigns.get(job.campaign_id);
+			const item = this.#inspection.checklistItems.get(job.checklist_item_id);
+			if (!campaign || !item) throw new Error("Durable probe target disappeared before result commit");
+			const newer = this.#db
+				.prepare(
+					"SELECT agent_job_created_at AS createdAt, agent_job_req_id AS reqId FROM inspection_results WHERE campaign_id = ? AND system_id = ? AND checklist_item_id = ? AND source_type = 'agent_auto' ORDER BY updated_at DESC LIMIT 1",
+				)
+				.get(campaign.id, job.system_id, item.id) as { createdAt: number; reqId: string | null } | undefined;
+			if (
+				newer &&
+				(newer.createdAt > job.created_at || (newer.createdAt === job.created_at && (newer.reqId ?? "") > job.id))
+			)
+				return;
+			const provenance = ` [reqId=${job.id}; sha256=${result.sha256 || "none"}]`;
+			if (!result.ok) {
+				const safeErr = stripAnsiAndUnsafeControls(result.error).slice(0, 2048);
+				this.#upsertAgentAutoResult({
+					campaignId: campaign.id,
+					dispatchId: job.dispatch_id,
+					systemId: job.system_id,
+					checklistItemId: item.id,
+					verdict: "error",
+					evidenceText: `${safeErr}${provenance}`,
+					job,
+				});
+			} else {
+				let probeKey = (item.probe_key ?? "software_inventory_search") as ProbeKey;
+				let probeParams: ProbeParams = approvedProbeParams(item) ?? {};
+				try {
+					const parsed = JSON.parse(job.payload_json) as { probeKey?: unknown; params?: unknown };
+					if (typeof parsed.probeKey === "string") probeKey = parsed.probeKey as ProbeKey;
+					if (parsed.params && typeof parsed.params === "object" && !Array.isArray(parsed.params)) {
+						probeParams = parsed.params as ProbeParams;
+					}
+				} catch {
+					/* fall back to item spec */
+				}
+				const rawText = stripAnsiAndUnsafeControls(result.data.toString("utf8"));
+				const affectedProducts = this.#noticeAffectedProducts(campaign);
+				const evaluation = evaluateAgentProbeCompliance({
+					probeKey,
+					params: probeParams,
+					rawOutput: rawText,
+					affectedProducts,
+					requirement: item.requirement,
+				});
+				this.#upsertAgentAutoResult({
+					campaignId: campaign.id,
+					dispatchId: job.dispatch_id,
+					systemId: job.system_id,
+					checklistItemId: item.id,
+					verdict: evaluation.verdict,
+					evidenceText: `${evaluation.summary.slice(0, 64 * 1024 - provenance.length)}${provenance}`,
+					job,
+				});
+				if (evaluation.verdict === "hit") {
+					const existingMatch = allMatches(this.#inspection, campaign.id).find((m) => m.system_id === job.system_id);
+					const liveReason = `终端断联续传核查命中：${item.title}: ${evaluation.summary.slice(0, 200)}`.slice(0, 1024);
+					const compJson = JSON.stringify(evaluation.matchedComponents.slice(0, 32));
+					if (!existingMatch) {
+						this.#inspection.impactMatches.create({
+							id: randomUUID(),
+							campaign_id: campaign.id,
+							system_id: job.system_id,
+							match_mode: "deterministic_sbom",
+							confidence: 0.98,
+							matched_components: compJson,
+							reason: liveReason,
+							operator_decision: "pending",
+							updated_at: Date.now(),
+						});
+					} else if (existingMatch.operator_decision === "pending") {
+						this.#inspection.impactMatches.update(existingMatch.id, {
+							confidence: Math.max(existingMatch.confidence, 0.98),
+							...(evaluation.matchedComponents.length > 0 ? { matched_components: compJson } : {}),
+							reason: liveReason,
+							updated_at: Date.now(),
+						});
+					}
+				}
+			}
+		}
+		guard.assertAuthorized?.();
+		if (job.dispatch_id && this.#options.jobStore) {
+			const stillPending = this.#options.jobStore.hasPendingForDispatch(job.dispatch_id);
+			if (!stillPending) {
+				const dispatchJobs = this.#options.jobStore
+					.list({ agentId: job.agent_id, limit: 200 })
+					.filter((entry) => entry.dispatch_id === job.dispatch_id);
+				const anyFailed = dispatchJobs.some((entry) => entry.status === "failed");
+				this.#inspection.dispatches.update(job.dispatch_id, {
+					agent_job_status: anyFailed ? "failed" : "done",
+				});
+			}
+		}
 	}
 }

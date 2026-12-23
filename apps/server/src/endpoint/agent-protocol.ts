@@ -115,6 +115,7 @@ export const ALL_PROBE_KEYS = [
 	"software_inventory_search",
 	"config_audit",
 	"file_indicator_check",
+	"readonly_command",
 ] as const;
 export const probeKeySchema = z.enum(ALL_PROBE_KEYS);
 const probeKey = probeKeySchema;
@@ -189,8 +190,10 @@ const result = z
 		reqId: id,
 		ok: z.boolean(),
 		error: description.optional(),
+		sha256: signature.optional(),
+		jobKind: z.enum(["sbom", "probe"]).optional(),
 	})
-	.refine((value) => !value.ok || value.error === undefined);
+	.refine((value) => (!value.ok || value.error === undefined) && (value.ok || value.sha256 === undefined));
 const exitVerifyOnline = z.strictObject({
 	t: z.literal("exit_verify"),
 	reqId: id,
@@ -233,13 +236,68 @@ const auditAck = z
 	.strictObject({ t: z.literal("audit_ack"), ...walCursorFields })
 	.refine((value) => (value.sequence === 0) === (value.signature === ""));
 const sbomCollect = z.strictObject({ t: z.literal("sbom_collect"), reqId: id, scopes });
-const readonlyProbe = z.strictObject({
-	t: z.literal("readonly_probe"),
-	reqId: id,
-	probeKey,
-	params: details,
-	timeoutMs: z.number().int().min(1).max(300_000),
-});
+const readonlyCommandSubject = z
+	.string()
+	.min(1)
+	.max(512)
+	.refine((value) => value.trim() === value && !hasUnsafeControlChar(value), "Unsafe command subject");
+const absoluteReadOnlyFile = readonlyCommandSubject.refine((value) => {
+	if (
+		/[?*|<>;&`$%]/.test(value) ||
+		value.includes("..") ||
+		value.includes("//") ||
+		value.includes("\\\\") ||
+		value.split(/[\\/]/).some((part) => part === "." || part === "..")
+	)
+		return false;
+	if (
+		/(^|[\\/._-])(shadow|gshadow|id_rsa|id_ed25519|id_ecdsa|id_dsa|htpasswd|netrc|pgpass|credentials?|secrets?|master\.key|private|ntds\.dit|sam|security|truststore|keytab|wallet)([\\/._-]|$)|\.(key|pem|pfx|p12|p8|ppk|jks|keystore|kdbx|kdb|keytab|env)$/i.test(
+			value,
+		)
+	)
+		return false;
+	const linux = ["/etc", "/opt", "/srv", "/usr/local", "/var/www"].some((root) => value.startsWith(`${root}/`));
+	const windows = ["C:\\ProgramData", "C:\\Program Files", "C:\\Program Files (x86)"].some((root) =>
+		value.toLowerCase().startsWith(`${root.toLowerCase()}\\`),
+	);
+	return (
+		(linux || windows) &&
+		/^(?:[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.(?:conf|cfg|ini|xml|yml|yaml|properties|txt|json|toml|config|defs)|os-release|sshd_config)$/i.test(
+			value.split(/[\\/]/).at(-1) ?? "",
+		)
+	);
+}, "A bounded configuration file under a fixed local root is required");
+const readonlyCommandParams = z.union([
+	z.strictObject({
+		commandId: z.literal("package_version"),
+		subject: readonlyCommandSubject
+			.regex(/^[A-Za-z0-9][A-Za-z0-9+._-]{0,127}$/)
+			.refine((value) => !value.includes("..")),
+	}),
+	z.strictObject({
+		commandId: z.literal("file_grep"),
+		subject: absoluteReadOnlyFile,
+		pattern: z
+			.string()
+			.min(1)
+			.max(128)
+			.refine((value) => !hasUnsafeControlChar(value), "Unsafe file search pattern"),
+		expect: z.enum(["must_match", "must_not_match", "report_only"]).optional(),
+	}),
+]);
+const readonlyProbe = z
+	.strictObject({
+		t: z.literal("readonly_probe"),
+		reqId: id,
+		probeKey,
+		params: details,
+		timeoutMs: z.number().int().min(1).max(300_000),
+	})
+	.superRefine((frame, context) => {
+		if (frame.probeKey !== "readonly_command") return;
+		if (readonlyCommandParams.safeParse(frame.params).success) return;
+		context.addIssue({ code: "custom", path: ["params"], message: "Invalid read-only command template" });
+	});
 const exitGrantNotice = z.strictObject({
 	t: z.literal("exit_grant_notice"),
 	authId: id,
@@ -256,6 +314,12 @@ const exitDenied = z.strictObject({
 	reason: description,
 	lockedUntil: timestamp.optional(),
 });
+const jobAck = z.strictObject({
+	t: z.literal("job_ack"),
+	reqId: id,
+	sha256: z.union([z.literal(""), signature]),
+	status: z.enum(["accepted", "duplicate", "rejected"]),
+});
 export const agentDownFrameSchema = z.union([
 	welcome,
 	sbomCollect,
@@ -264,6 +328,7 @@ export const agentDownFrameSchema = z.union([
 	exitApproved,
 	exitDenied,
 	auditAck,
+	jobAck,
 ]);
 export type AgentDownFrame = z.infer<typeof agentDownFrameSchema>;
 

@@ -29,6 +29,7 @@ import (
 	"sentinel-inspect/agent/internal/executor"
 	"sentinel-inspect/agent/internal/exitauth"
 	"sentinel-inspect/agent/internal/ipc"
+	"sentinel-inspect/agent/internal/joboutbox"
 	"sentinel-inspect/agent/internal/protection"
 	"sentinel-inspect/agent/internal/protocol"
 	"sentinel-inspect/agent/internal/transport"
@@ -37,6 +38,7 @@ import (
 type agent struct {
 	cfg        config.Config
 	log        *auditlog.Log
+	outbox     *joboutbox.Store
 	secret     []byte
 	authorized atomic.Bool
 	guardAlive atomic.Bool
@@ -122,7 +124,12 @@ func main() {
 		log.Fatal(err)
 	}
 	defer audit.Close()
-	a := &agent{cfg: cfg, log: audit, secret: secret}
+	outboxDir := filepath.Join(filepath.Dir(cfg.AuditPath), "job-outbox")
+	outbox, err := joboutbox.Open(outboxDir)
+	if err != nil {
+		log.Fatalf("OPERATOR ACTION REQUIRED: job outbox unavailable at %s; preserve files and repair storage before restarting Agent: %v", outboxDir, err)
+	}
+	a := &agent{cfg: cfg, log: audit, outbox: outbox, secret: secret}
 	if err := platformRun(a); err != nil {
 		log.Fatal(err)
 	}
@@ -201,8 +208,12 @@ func (a *agent) run(ctx context.Context) error {
 	a.client = &transport.Client{
 		URL: a.cfg.ManagerURL, Token: a.cfg.Token, CertPin: a.cfg.CertPin, RootCAs: rootCAs,
 		Hello: a.hello, AuditSnapshot: a.auditSnapshot, Handle: a.handle,
-		GuardAlive: a.guardAlive.Load,
-		OnError:    func(err error) { log.Printf("manager connection unavailable: %v", redact(err)) },
+		GuardAlive:  a.guardAlive.Load,
+		OnConnected: a.flushPendingJobs,
+		OnError:     func(err error) { log.Printf("manager connection unavailable: %v", redact(err)) },
+	}
+	if a.outbox == nil {
+		return errors.New("durable job outbox is required before connecting to the manager")
 	}
 	if err := a.firstGuardPulse(ctx); err != nil {
 		return err
@@ -408,6 +419,10 @@ func (a *agent) auditSnapshot() (transport.AuditSnapshot, error) {
 	return &agentAuditSnapshot{snapshot: snapshot}, nil
 }
 
+func (a *agent) reportOutboxFault(reqID string, err error) {
+	log.Printf("OPERATOR ACTION REQUIRED: Agent job result reqId=%s is not durably deliverable; preserve job-outbox beside audit WAL, inspect storage and reconcile with manager before retry: %v", reqID, err)
+}
+
 func (a *agent) handle(ctx context.Context, frame any) ([]any, error) {
 	switch request := frame.(type) {
 	case protocol.ExitGrantNotice:
@@ -442,18 +457,77 @@ func (a *agent) handle(ctx context.Context, frame any) ([]any, error) {
 	case protocol.ExitDenied:
 		a.deliver(request.ReqID, ipc.Response{Error: request.Reason})
 		return nil, nil
+	case protocol.JobAck:
+		if a.outbox != nil {
+			if _, err := a.outbox.AckWithError(request.ReqID, request.SHA256, request.Status); err != nil {
+				// A rejected ACK is not permission to discard forensic evidence. The
+				// operator must resolve the manager-side job and obtain a verified
+				// accepted/duplicate receipt; never silently delete the local result.
+				a.reportOutboxFault(request.ReqID, err)
+			}
+		}
+		return nil, nil
 	case protocol.ReadOnlyProbe:
+		if a.outbox != nil {
+			cached, ok, err := a.outbox.Get(request.ReqID)
+			if err != nil {
+				a.reportOutboxFault(request.ReqID, err)
+				return nil, fmt.Errorf("unable to verify cached probe result: %w", err)
+			}
+			if ok {
+				return framesFromOutboxEntry(cached)
+			}
+			if !a.outbox.TryBegin(request.ReqID) {
+				// Already executing this exact reqID locally; avoid duplicate work.
+				return nil, nil
+			}
+			defer a.outbox.End(request.ReqID)
+		}
 		data, err := executor.ExecuteProbe(ctx, request.ProbeKey, request.Params, request.TimeoutMS)
 		if err != nil {
-			return []any{protocol.Result{T: "result", ReqID: request.ReqID, OK: false, Error: boundError(err)}}, nil
+			errText := boundError(err)
+			if a.outbox != nil {
+				if _, persistErr := a.outbox.Put(request.ReqID, "probe", false, nil, errText); persistErr != nil {
+					a.reportOutboxFault(request.ReqID, persistErr)
+					return nil, fmt.Errorf("unable to persist failed probe result: %w", persistErr)
+				}
+			}
+			return []any{protocol.Result{T: "result", ReqID: request.ReqID, OK: false, Error: errText, JobKind: "probe"}}, nil
+		}
+		if a.outbox != nil {
+			if _, err := a.outbox.Put(request.ReqID, "probe", true, data, ""); err != nil {
+				a.reportOutboxFault(request.ReqID, err)
+				return nil, fmt.Errorf("unable to persist probe result: %w", err)
+			}
 		}
 		return streamFrames(request.ReqID, data, false)
 	case protocol.SBOMCollect:
+		if a.outbox != nil {
+			cached, ok, err := a.outbox.Get(request.ReqID)
+			if err != nil {
+				a.reportOutboxFault(request.ReqID, err)
+				return nil, fmt.Errorf("unable to verify cached SBOM result: %w", err)
+			}
+			if ok {
+				return framesFromOutboxEntry(cached)
+			}
+			if !a.outbox.TryBegin(request.ReqID) {
+				return nil, nil
+			}
+			defer a.outbox.End(request.ReqID)
+		}
 		collectCtx, cancel := context.WithTimeout(ctx, 115*time.Second)
 		defer cancel()
 		components, err := collector.Collect(collectCtx, request.Scopes)
 		if err != nil {
-			return []any{protocol.Result{T: "result", ReqID: request.ReqID, OK: false, Error: boundError(err)}}, nil
+			errText := boundError(err)
+			if a.outbox != nil {
+				if _, persistErr := a.outbox.Put(request.ReqID, "sbom", false, nil, errText); persistErr != nil {
+					a.reportOutboxFault(request.ReqID, persistErr)
+					return nil, fmt.Errorf("unable to persist failed SBOM result: %w", persistErr)
+				}
+			}
+			return []any{protocol.Result{T: "result", ReqID: request.ReqID, OK: false, Error: errText, JobKind: "sbom"}}, nil
 		}
 		if components == nil {
 			components = []collector.Component{}
@@ -462,10 +536,71 @@ func (a *agent) handle(ctx context.Context, frame any) ([]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return streamFrames(request.ReqID, data, true)
+		return a.persistSBOMResult(request.ReqID, data)
 	default:
 		return nil, nil
 	}
+}
+
+func (a *agent) persistSBOMResult(reqID string, data []byte) ([]any, error) {
+	if a.outbox == nil {
+		return nil, errors.New("durable job outbox is required before reporting SBOM results")
+	}
+	if len(data) > protocol.MaxStreamBytes {
+		errText := fmt.Sprintf("SBOM result exceeds 32 MiB manager limit (%d bytes); collect narrower scopes", len(data))
+		if _, err := a.outbox.Put(reqID, "sbom", false, nil, errText); err != nil {
+			a.reportOutboxFault(reqID, err)
+			return nil, fmt.Errorf("unable to persist oversize SBOM failure: %w", err)
+		}
+		return []any{protocol.Result{T: "result", ReqID: reqID, OK: false, Error: errText, JobKind: "sbom"}}, nil
+	}
+	if _, err := a.outbox.Put(reqID, "sbom", true, data, ""); err != nil {
+		a.reportOutboxFault(reqID, err)
+		return nil, fmt.Errorf("unable to persist SBOM result: %w", err)
+	}
+	return streamFrames(reqID, data, true)
+}
+
+func (a *agent) flushPendingJobs(ctx context.Context) {
+	if a.outbox == nil || a.client == nil {
+		return
+	}
+	entries, err := a.outbox.Pending()
+	if err != nil {
+		a.reportOutboxFault("all-pending", err)
+		return
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		frames, err := framesFromOutboxEntry(entry)
+		if err != nil {
+			continue
+		}
+		for _, frame := range frames {
+			if err := a.client.Submit(ctx, frame); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func framesFromOutboxEntry(entry joboutbox.Entry) ([]any, error) {
+	if !entry.OK {
+		return []any{protocol.Result{
+			T:       "result",
+			ReqID:   entry.ReqID,
+			OK:      false,
+			Error:   entry.Error,
+			JobKind: entry.JobKind,
+		}}, nil
+	}
+	data, err := entry.Data()
+	if err != nil {
+		return nil, err
+	}
+	return streamFrames(entry.ReqID, data, entry.JobKind == "sbom")
 }
 func boundError(err error) string {
 	s := err.Error()
@@ -476,8 +611,14 @@ func boundError(err error) string {
 }
 func streamFrames(reqID string, data []byte, report bool) ([]any, error) {
 	if len(data) > protocol.MaxStreamBytes {
-		return []any{protocol.Result{T: "result", ReqID: reqID, OK: false, Error: "response exceeds stream limit"}}, nil
+		return nil, errors.New("response exceeds manager stream limit; do not transmit an unpersisted result")
 	}
+	jobKind := "probe"
+	if report {
+		jobKind = "sbom"
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
 	count := (len(data) + protocol.ChunkBytes - 1) / protocol.ChunkBytes
 	if count == 0 {
 		count = 1
@@ -494,6 +635,6 @@ func streamFrames(reqID string, data []byte, report bool) ([]any, error) {
 		}
 		out = append(out, protocol.Data{T: "data", ReqID: reqID, Seq: i, B64: base64.StdEncoding.EncodeToString(data[begin:end]), Done: i == count-1})
 	}
-	out = append(out, protocol.Result{T: "result", ReqID: reqID, OK: true})
+	out = append(out, protocol.Result{T: "result", ReqID: reqID, OK: true, SHA256: digest, JobKind: jobKind})
 	return out, nil
 }

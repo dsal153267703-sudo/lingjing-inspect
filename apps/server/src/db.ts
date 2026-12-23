@@ -279,7 +279,9 @@ CREATE TABLE IF NOT EXISTS inspection_results (
   human_verdict TEXT,                         -- 人工复核终审结论
   human_reviewer TEXT,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  agent_job_req_id TEXT,
+  agent_job_created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_results_triage ON inspection_results(campaign_id, ai_triage_flag);
 
@@ -310,7 +312,8 @@ CREATE TABLE IF NOT EXISTS remediation_logs (
   actor TEXT NOT NULL,
   action TEXT NOT NULL,
   detail TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  agent_job_req_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS inspection_reports (
@@ -323,7 +326,113 @@ CREATE TABLE IF NOT EXISTS inspection_reports (
   created_by_role TEXT NOT NULL DEFAULT 'admin',
   scope_systems_json TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL
-);`;
+);
+
+-- ==================== 四、断点续跑与离线零误差同步领域 ====================
+CREATE TABLE IF NOT EXISTS llm_task_checkpoints (
+  id TEXT PRIMARY KEY,
+  task_kind TEXT NOT NULL,                    -- notice_extract | campaign_match | campaign_triage | campaign_report
+  target_id TEXT NOT NULL,                    -- notice_id 或 campaign_id
+  scope_hash TEXT NOT NULL DEFAULT 'global',  -- 操作人/范围摘要哈希，防越权串联与范围漂移
+  status TEXT NOT NULL DEFAULT 'running',     -- running | paused_llm_offline | completed | failed
+  total_units INTEGER NOT NULL DEFAULT 0,
+  completed_units INTEGER NOT NULL DEFAULT 0,
+  completed_keys_json TEXT NOT NULL DEFAULT '[]',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  last_error TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  lease_token TEXT NOT NULL DEFAULT '',
+  lease_expires_at INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(task_kind, target_id, scope_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_ckpt_status ON llm_task_checkpoints(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_ckpt_target ON llm_task_checkpoints(target_id, task_kind);
+
+CREATE TABLE IF NOT EXISTS agent_jobs (
+  id TEXT PRIMARY KEY,                        -- reqId (UUID)
+  agent_id TEXT NOT NULL REFERENCES check_agents(id) ON DELETE CASCADE,
+  job_type TEXT NOT NULL,                     -- sbom_collect | readonly_probe
+  payload_json TEXT NOT NULL,
+  payload_sha256 TEXT NOT NULL,
+  campaign_id TEXT REFERENCES inspection_campaigns(id) ON DELETE CASCADE,
+  system_id TEXT REFERENCES business_systems(id) ON DELETE CASCADE,
+  dispatch_id TEXT REFERENCES campaign_dispatches(id) ON DELETE CASCADE,
+  checklist_item_id TEXT REFERENCES checklist_items(id) ON DELETE CASCADE,
+  remediation_task_id TEXT REFERENCES remediation_tasks(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'queued',      -- queued | dispatched | completed | failed | cancelled_revoked
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  result_sha256 TEXT NOT NULL DEFAULT '',
+  result_json TEXT,
+  error_message TEXT,
+  requested_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  business_committed_at INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  failure_kind TEXT NOT NULL DEFAULT '',
+  manual_request INTEGER NOT NULL DEFAULT 0 CHECK(manual_request IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_agent_status ON agent_jobs(agent_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_campaign ON agent_jobs(campaign_id, status);
+
+-- Independent receipts survive every business-object FK cascade. They are not
+-- business scan results: replay data is quarantined for administrator review.
+CREATE TABLE IF NOT EXISTS agent_job_tombstones (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  job_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  payload_sha256 TEXT NOT NULL,
+  campaign_id TEXT,
+  system_id TEXT,
+  dispatch_id TEXT,
+  checklist_item_id TEXT,
+  remediation_task_id TEXT,
+  requested_by TEXT NOT NULL,
+  prior_status TEXT NOT NULL,
+  prior_result_sha256 TEXT NOT NULL DEFAULT '',
+  prior_error_message TEXT,
+  prior_business_committed_at INTEGER NOT NULL DEFAULT 0,
+  capture_state TEXT NOT NULL DEFAULT 'awaiting_result' CHECK(capture_state IN ('awaiting_result','quarantined_success','quarantined_failure')),
+  result_sha256 TEXT NOT NULL DEFAULT '',
+  result_blob BLOB,
+  result_error TEXT,
+  result_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  deleted_at INTEGER NOT NULL,
+  captured_at INTEGER NOT NULL DEFAULT 0,
+  cause TEXT NOT NULL DEFAULT 'business_or_agent_deleted'
+);
+CREATE INDEX IF NOT EXISTS idx_agent_job_tombstones_agent ON agent_job_tombstones(agent_id, deleted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_job_tombstones_state ON agent_job_tombstones(capture_state, deleted_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_job_sequences (
+  agent_id TEXT PRIMARY KEY,
+  last_created_at INTEGER NOT NULL
+);
+
+-- No foreign keys: manually requested raw results remain reviewable even if
+-- the Agent or an unrelated business object is later deleted.
+CREATE TABLE IF NOT EXISTS agent_job_outputs (
+  job_id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  job_type TEXT NOT NULL,
+  requested_by TEXT NOT NULL,
+  payload_sha256 TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK(outcome IN ('success','failure')),
+  result_sha256 TEXT NOT NULL DEFAULT '',
+  result_blob BLOB,
+  result_error TEXT,
+  result_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  captured_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_job_outputs_agent ON agent_job_outputs(agent_id,captured_at DESC);`;
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): boolean {
 	const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
@@ -348,6 +457,77 @@ export function openDatabase(path: string = DEFAULT_DATABASE_PATH): DatabaseSync
 		ensureColumn(db, "inspection_notices", "created_by", "TEXT NOT NULL DEFAULT ''");
 		ensureColumn(db, "inspection_reports", "created_by_role", "TEXT NOT NULL DEFAULT 'admin'");
 		ensureColumn(db, "inspection_reports", "scope_systems_json", "TEXT NOT NULL DEFAULT '[]'");
+		ensureColumn(db, "llm_task_checkpoints", "lease_token", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "llm_task_checkpoints", "lease_expires_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "agent_jobs", "business_committed_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "agent_jobs", "remediation_task_id", "TEXT REFERENCES remediation_tasks(id) ON DELETE CASCADE");
+		ensureColumn(db, "agent_jobs", "next_retry_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "agent_jobs", "failure_kind", "TEXT NOT NULL DEFAULT ''");
+		ensureColumn(db, "agent_jobs", "manual_request", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "agent_job_tombstones", "payload_json", "TEXT NOT NULL DEFAULT '{}'");
+		db.exec(`INSERT INTO agent_job_sequences(agent_id,last_created_at)
+			SELECT agent_id,MAX(created_at) FROM agent_jobs WHERE 1 GROUP BY agent_id
+			ON CONFLICT(agent_id) DO UPDATE SET last_created_at=MAX(last_created_at,excluded.last_created_at)`);
+		db.exec(
+			"CREATE INDEX IF NOT EXISTS idx_agent_jobs_agent_due ON agent_jobs(agent_id,status,next_retry_at,created_at)",
+		);
+		// Install this only after old agent_jobs tables gained all referenced
+		// columns. A business FK cascade and its tombstone insert are one SQLite
+		// transaction; an insertion failure aborts the deletion rather than lose
+		// an unacknowledged reqId.
+		db.exec(`CREATE TRIGGER IF NOT EXISTS trg_agent_jobs_preserve_receipt
+			BEFORE DELETE ON agent_jobs BEGIN
+			INSERT INTO agent_job_tombstones (
+				id,agent_id,job_type,payload_json,payload_sha256,campaign_id,system_id,dispatch_id,
+				checklist_item_id,remediation_task_id,requested_by,prior_status,
+				prior_result_sha256,prior_error_message,prior_business_committed_at,
+				created_at,deleted_at,cause
+			) VALUES (
+				OLD.id,OLD.agent_id,OLD.job_type,OLD.payload_json,OLD.payload_sha256,OLD.campaign_id,
+				OLD.system_id,OLD.dispatch_id,OLD.checklist_item_id,OLD.remediation_task_id,
+				OLD.requested_by,OLD.status,OLD.result_sha256,OLD.error_message,
+				OLD.business_committed_at,OLD.created_at,CAST(unixepoch('subsec')*1000 AS INTEGER),
+				'business_or_agent_deleted'
+			);
+			END`);
+		db.exec(`CREATE TRIGGER IF NOT EXISTS trg_agent_jobs_no_retired_reqid
+			BEFORE INSERT ON agent_jobs WHEN EXISTS (SELECT 1 FROM agent_job_tombstones WHERE id=NEW.id)
+			BEGIN SELECT RAISE(ABORT, 'retired Agent reqId cannot be reused'); END`);
+		// A captured receipt and its raw evidence must never be silently replaced
+		// or removed. The only allowed update is the one-way first capture, with
+		// all identity, original request and deletion provenance fields frozen.
+		db.exec(`CREATE TRIGGER IF NOT EXISTS trg_agent_job_tombstones_no_delete
+			BEFORE DELETE ON agent_job_tombstones
+			BEGIN SELECT RAISE(ABORT, 'Agent quarantine evidence is immutable'); END`);
+		db.exec(`CREATE TRIGGER IF NOT EXISTS trg_agent_job_tombstones_capture_once
+			BEFORE UPDATE ON agent_job_tombstones WHEN
+				OLD.capture_state != 'awaiting_result'
+				OR NEW.capture_state NOT IN ('quarantined_success','quarantined_failure')
+				OR NEW.id IS NOT OLD.id OR NEW.agent_id IS NOT OLD.agent_id
+				OR NEW.job_type IS NOT OLD.job_type OR NEW.payload_json IS NOT OLD.payload_json
+				OR NEW.payload_sha256 IS NOT OLD.payload_sha256
+				OR NEW.campaign_id IS NOT OLD.campaign_id OR NEW.system_id IS NOT OLD.system_id
+				OR NEW.dispatch_id IS NOT OLD.dispatch_id OR NEW.checklist_item_id IS NOT OLD.checklist_item_id
+				OR NEW.remediation_task_id IS NOT OLD.remediation_task_id
+				OR NEW.requested_by IS NOT OLD.requested_by OR NEW.prior_status IS NOT OLD.prior_status
+				OR NEW.prior_result_sha256 IS NOT OLD.prior_result_sha256
+				OR NEW.prior_error_message IS NOT OLD.prior_error_message
+				OR NEW.prior_business_committed_at IS NOT OLD.prior_business_committed_at
+				OR NEW.created_at IS NOT OLD.created_at OR NEW.deleted_at IS NOT OLD.deleted_at
+				OR NEW.cause IS NOT OLD.cause
+			BEGIN SELECT RAISE(ABORT, 'Agent quarantine evidence is immutable'); END`);
+		db.exec(`CREATE TRIGGER IF NOT EXISTS trg_agent_job_outputs_no_update
+			BEFORE UPDATE ON agent_job_outputs
+			BEGIN SELECT RAISE(ABORT, 'Agent manual output is immutable'); END`);
+		db.exec(`CREATE TRIGGER IF NOT EXISTS trg_agent_job_outputs_no_delete
+			BEFORE DELETE ON agent_job_outputs
+			BEGIN SELECT RAISE(ABORT, 'Agent manual output is immutable'); END`);
+		ensureColumn(db, "inspection_results", "agent_job_req_id", "TEXT");
+		ensureColumn(db, "inspection_results", "agent_job_created_at", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "remediation_logs", "agent_job_req_id", "TEXT");
+		db.exec(
+			"CREATE UNIQUE INDEX IF NOT EXISTS idx_remediation_log_agent_job ON remediation_logs(agent_job_req_id) WHERE agent_job_req_id IS NOT NULL",
+		);
 		ensureColumn(db, "check_agents", "abnormal_acked_at", "INTEGER NOT NULL DEFAULT 0");
 		ensureColumn(db, "check_agents", "last_hello_at", "INTEGER NOT NULL DEFAULT 0");
 		ensureColumn(db, "check_agents", "wal_ack_sequence", "INTEGER NOT NULL DEFAULT 0");

@@ -17,7 +17,11 @@ import (
 )
 
 const MaxFrameBytes = 8 << 20
-const MaxStreamBytes = 256 << 20
+
+// Match the manager's Agent SBOM stream ceiling and the Agent's durable
+// outbox entry budget. Oversize inventory must become a durable failed job,
+// never an unacknowledgeable successful stream.
+const MaxStreamBytes = 32 << 20
 const ChunkBytes = 512 << 10
 const MaxAuditBatchBytes = 1 << 20
 const MaxAuditBatchEvents = 256
@@ -169,10 +173,12 @@ type Data struct {
 	Done  bool   `json:"done"`
 }
 type Result struct {
-	T     string `json:"t"`
-	ReqID string `json:"reqId"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	T       string `json:"t"`
+	ReqID   string `json:"reqId"`
+	OK      bool   `json:"ok"`
+	Error   string `json:"error,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+	JobKind string `json:"jobKind,omitempty"`
 }
 type ExitVerify struct {
 	T         string `json:"t"`
@@ -231,6 +237,12 @@ type ExitDenied struct {
 	ReqID       string `json:"reqId"`
 	Reason      string `json:"reason"`
 	LockedUntil *int64 `json:"lockedUntil,omitempty"`
+}
+type JobAck struct {
+	T      string `json:"t"`
+	ReqID  string `json:"reqId"`
+	SHA256 string `json:"sha256"`
+	Status string `json:"status"`
 }
 
 // strictObjectFields mirrors z.strictObject: unknown, missing, and null
@@ -293,6 +305,9 @@ func DecodeDown(data []byte) (any, error) {
 		out = &ExitDenied{}
 		required = []string{"t", "reqId", "reason"}
 		optional = []string{"lockedUntil"}
+	case "job_ack":
+		out = &JobAck{}
+		required = []string{"t", "reqId", "sha256", "status"}
 	default:
 		return nil, fmt.Errorf("unknown manager frame %q", tag.T)
 	}
@@ -331,6 +346,8 @@ func DecodeDown(data []byte) (any, error) {
 	case *ExitApproved:
 		return *v, nil
 	case *ExitDenied:
+		return *v, nil
+	case *JobAck:
 		return *v, nil
 	default:
 		return nil, errors.New("unsupported frame")
@@ -373,9 +390,12 @@ func validateDown(frame any) error {
 		}
 		switch f.ProbeKey {
 		case "process_cmdlines", "service_version", "config_grep", "port_listen_check",
-			"software_inventory_search", "config_audit", "file_indicator_check":
+			"software_inventory_search", "config_audit", "file_indicator_check", "readonly_command":
 		default:
 			return errors.New("unknown probeKey")
+		}
+		if f.ProbeKey == "readonly_command" && !validReadOnlyCommandParams(f.Params) {
+			return errors.New("invalid readonly_command parameters")
 		}
 	case *ExitGrantNotice:
 		if !validID(f.AuthID) || f.ExpiresAt < 0 {
@@ -390,10 +410,62 @@ func validateDown(frame any) error {
 		if !validID(f.ReqID) || !validString(f.Reason, 2048) || f.LockedUntil != nil && *f.LockedUntil < 0 {
 			return errors.New("invalid exit_denied")
 		}
+	case *JobAck:
+		if f.T != "job_ack" || !validID(f.ReqID) {
+			return errors.New("invalid job_ack")
+		}
+		if f.SHA256 != "" && !signaturePattern.MatchString(f.SHA256) {
+			return errors.New("invalid job_ack sha256")
+		}
+		switch f.Status {
+		case "accepted", "duplicate", "rejected":
+		default:
+			return errors.New("invalid job_ack status")
+		}
 	default:
 		return errors.New("unknown manager frame")
 	}
 	return nil
+}
+
+func validReadOnlyCommandParams(params map[string]any) bool {
+	commandID, ok := params["commandId"].(string)
+	if !ok {
+		return false
+	}
+	subject, ok := params["subject"].(string)
+	if !ok || !validString(subject, 512) {
+		return false
+	}
+	switch commandID {
+	case "package_version":
+		return len(params) == 2
+	case "file_grep":
+		if len(params) < 3 || len(params) > 4 {
+			return false
+		}
+		pattern, ok := params["pattern"].(string)
+		if !ok || !validString(pattern, 128) {
+			return false
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			return false
+		}
+		if rawExpect, present := params["expect"]; present {
+			expect, ok := rawExpect.(string)
+			if !ok || (expect != "must_match" && expect != "must_not_match" && expect != "report_only") {
+				return false
+			}
+		}
+		for key := range params {
+			if key != "commandId" && key != "subject" && key != "pattern" && key != "expect" {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 func EncodeUp(frame any) ([]byte, error) {
 	if err := validateUp(frame); err != nil {
@@ -482,6 +554,12 @@ func validateUp(frame any) error {
 	case Result:
 		if f.T != "result" || !validID(f.ReqID) || f.OK && f.Error != "" || len(f.Error) > 2048 {
 			return errors.New("invalid result")
+		}
+		if f.SHA256 != "" && (!f.OK || !signaturePattern.MatchString(f.SHA256)) {
+			return errors.New("invalid result sha256")
+		}
+		if f.JobKind != "" && f.JobKind != "sbom" && f.JobKind != "probe" {
+			return errors.New("invalid result jobKind")
 		}
 	case ExitVerify:
 		if f.T != "exit_verify" || !validID(f.ReqID) || f.AuthID != "" && !validID(f.AuthID) || !codePattern.MatchString(f.Code) {

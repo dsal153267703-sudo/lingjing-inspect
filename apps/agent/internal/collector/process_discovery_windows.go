@@ -6,7 +6,7 @@ import (
 	"context"
 	"path/filepath"
 	"runtime"
-	"strings"
+	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -57,27 +57,13 @@ func queryWindowsProcessCommandLine(handle windows.Handle) string {
 }
 
 func shouldInspectProcessCmdline(name string) bool {
-	lower := strings.ToLower(name)
-	for _, token := range []string{
-		"java", "node", "python", "uvicorn", "gunicorn", "celery",
-		"dotnet", "php", "ruby", "nginx", "httpd", "apache", "redis",
-		"mysqld", "mariadbd", "postgres", "mongod", "tomcat", "nacos",
-	} {
-		if strings.Contains(lower, token) {
-			return true
-		}
-	}
-	return false
+	return IsRuntimeFrameworkProcess(name)
 }
 
-func inferJavaAppWorkDir(args []string) string {
-	for i := 0; i < len(args)-1; i++ {
-		if args[i] == "-jar" {
-			candidate := strings.TrimSpace(args[i+1])
-			if candidate != "" && filepath.IsAbs(candidate) {
-				return filepath.Dir(candidate)
-			}
-		}
+func inferWindowsAppWorkDir(name string, args []string) string {
+	dirs := InferAppWorkDirs(name, args)
+	if len(dirs) > 0 {
+		return dirs[0]
 	}
 	return ""
 }
@@ -113,6 +99,7 @@ func discoverRunningProcesses(ctx context.Context) []RunningProcess {
 		}
 		if pid > 4 {
 			if handle, openErr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid); openErr == nil {
+				proc.StartMarker = processStartMarkerFromHandle(handle)
 				size := uint32(len(buf))
 				if queryErr := windows.QueryFullProcessImageName(handle, 0, &buf[0], &size); queryErr == nil && size > 0 {
 					proc.ExePath = windows.UTF16ToString(buf[:size])
@@ -121,7 +108,7 @@ func discoverRunningProcesses(ctx context.Context) []RunningProcess {
 				if shouldInspectProcessCmdline(name) {
 					if cmdline := queryWindowsProcessCommandLine(handle); cmdline != "" {
 						proc.Args = SplitWindowsCommandLine(cmdline)
-						if appDir := inferJavaAppWorkDir(proc.Args); appDir != "" {
+						if appDir := inferWindowsAppWorkDir(name, proc.Args); appDir != "" {
 							proc.WorkDir = appDir
 						}
 					}
@@ -135,4 +122,24 @@ func discoverRunningProcesses(ctx context.Context) []RunningProcess {
 		}
 	}
 	return result
+}
+
+func processStartMarkerFromHandle(handle windows.Handle) string {
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &user); err != nil {
+		return ""
+	}
+	return strconv.FormatUint(uint64(created.HighDateTime)<<32|uint64(created.LowDateTime), 16)
+}
+
+func processStartMarker(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = windows.CloseHandle(handle) }()
+	return processStartMarkerFromHandle(handle)
 }

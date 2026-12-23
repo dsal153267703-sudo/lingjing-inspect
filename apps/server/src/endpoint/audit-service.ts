@@ -1,5 +1,5 @@
 /** Token-bound guard ingress and administrator-only endpoint operations. */
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -17,6 +17,7 @@ import {
 import { openRegularFileStreamNoFollow } from "../lib/fs-safe.js";
 import { boundedPage as boundedPageLimit } from "../lib/pagination.js";
 import { hasUnsafeControlChar, SAFE_ID_REGEX } from "../lib/text-sanitize.js";
+import { DEFAULT_FULL_DISK_PROBE_MS, DEFAULT_REQUEST_MS, DEFAULT_SBOM_REQUEST_MS } from "./agent-gateway.js";
 import { type AgentDownFrame, ALL_PROBE_KEYS, ALL_SBOM_SCOPES } from "./agent-protocol.js";
 import type { AgentExitAuth } from "./exit-auth.js";
 import { guardCorroboratesLatestClaim, isGuardConfirmedShutdown } from "./shutdown-proof.js";
@@ -26,14 +27,49 @@ type Store = ReturnType<typeof createAgentStore>;
 type AgentResult = { ok: boolean; data?: Buffer; error?: string };
 type ProbeKey = Extract<AgentDownFrame, { t: "readonly_probe" }>["probeKey"];
 type Scope = Extract<AgentDownFrame, { t: "sbom_collect" }>["scopes"][number];
+type ManualJobStatus = "queued" | "dispatched" | "completed" | "failed" | "cancelled_revoked" | "quarantined";
+type ManualJobContext = { durable: true; manualRequest: true; reqId: string; requestedBy: string };
+const REQUEST_ID_V4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+export class ManualRequestConflictError extends Error {}
+function canonicalManualValue(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(canonicalManualValue);
+	if (value && typeof value === "object")
+		return Object.fromEntries(
+			Object.entries(value as Record<string, unknown>)
+				.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+				.map(([key, entry]) => [key, canonicalManualValue(entry)]),
+		);
+	return value;
+}
+function manualPayloadDigest(value: unknown): string {
+	return createHash("sha256")
+		.update(JSON.stringify(canonicalManualValue(value)) ?? "")
+		.digest("hex");
+}
+export type ManualJobReceipt = {
+	reqId: string;
+	status: ManualJobStatus;
+	queued: boolean;
+	ok: boolean;
+	resultBytes?: number;
+	resultSha256?: string;
+	evidenceUrl?: string;
+	error?: string;
+};
 
 export interface AuditGateway {
-	collectSbom(agentId: string, scopes: Scope[], timeoutMs?: number): Promise<AgentResult>;
+	collectSbom(
+		agentId: string,
+		scopes: Scope[],
+		timeoutMs?: number,
+		jobContext?: ManualJobContext,
+	): Promise<AgentResult>;
 	executeReadOnly(
 		agentId: string,
 		probeKey: ProbeKey,
 		params: Record<string, string | number | boolean | null>,
 		timeoutMs?: number,
+		jobContext?: ManualJobContext,
 	): Promise<AgentResult>;
 	sendExitGrant(agentId: string, notice: Extract<AgentDownFrame, { t: "exit_grant_notice" }>): boolean;
 	disconnectToken(tokenId: string): void;
@@ -695,6 +731,11 @@ export class AgentAuditService {
 	readonly #allAudit;
 	readonly #visibleAudit;
 	readonly #latestConfirmedGuardExit;
+	readonly #manualJobStatus;
+	readonly #manualAnyJob;
+	readonly #manualAnyTombstone;
+	readonly #manualTombstoneStatus;
+	readonly #manualOutput;
 
 	constructor(
 		db: DatabaseSync,
@@ -708,6 +749,17 @@ export class AgentAuditService {
 		},
 	) {
 		this.#store = store;
+		this.#manualJobStatus = db.prepare("SELECT status FROM agent_jobs WHERE id=? AND agent_id=?");
+		this.#manualAnyJob = db.prepare(
+			"SELECT agent_id,job_type,payload_json,payload_sha256,requested_by,manual_request FROM agent_jobs WHERE id=?",
+		);
+		this.#manualAnyTombstone = db.prepare("SELECT id FROM agent_job_tombstones WHERE id=?");
+		this.#manualOutput = db.prepare(
+			"SELECT outcome,result_sha256,result_bytes,result_error FROM agent_job_outputs WHERE job_id=? AND agent_id=?",
+		);
+		this.#manualTombstoneStatus = db.prepare(
+			"SELECT capture_state AS status FROM agent_job_tombstones WHERE id=? AND agent_id=?",
+		);
 		this.#gateway = options.gateway;
 		this.#exitAuth = options.exitAuth;
 		this.#downloadsDir = options.downloadsDir;
@@ -1514,26 +1566,182 @@ export class AgentAuditService {
 			canContinue,
 		);
 	}
-	collectSbom(agentId: string, requestedScopes: Scope[], timeoutMs?: number): Promise<AgentResult> {
+	#manualReceipt(agentId: string, reqId: string, result: AgentResult): ManualJobReceipt {
+		const live = this.#manualJobStatus.get(reqId, agentId) as { status: ManualJobStatus } | undefined;
+		const tombstone = live
+			? undefined
+			: (this.#manualTombstoneStatus.get(reqId, agentId) as { status: string } | undefined);
+		if (!live && !tombstone) throw new Error("Durable manual Agent job receipt is missing");
+		const status: ManualJobStatus = tombstone ? "quarantined" : (live as { status: ManualJobStatus }).status;
+		const queued = status === "queued" || status === "dispatched";
+		const output = this.#manualOutput.get(reqId, agentId) as
+			| { outcome: "success" | "failure"; result_sha256: string; result_bytes: number; result_error: string | null }
+			| undefined;
+		const completed = status === "completed" && output?.outcome === "success";
+		if (status === "completed" && !completed)
+			throw new Error("Manual Agent job was marked complete without durable output evidence");
+		if (
+			completed &&
+			result.ok &&
+			result.data &&
+			(createHash("sha256").update(result.data).digest("hex") !== output.result_sha256 ||
+				result.data.length !== output.result_bytes)
+		)
+			throw new Error("Manual Agent response conflicts with durable output evidence");
+		return {
+			reqId,
+			status,
+			queued,
+			ok: completed,
+			...(completed
+				? {
+						resultBytes: output.result_bytes,
+						resultSha256: output.result_sha256,
+						evidenceUrl: `/api/agents/${agentId}/jobs/${reqId}/evidence`,
+					}
+				: {}),
+			...(!completed && !queued
+				? { error: output?.result_error ?? result.error ?? "Agent result requires manual recovery" }
+				: {}),
+		};
+	}
+	#observeManualDispatch(agentId: string, reqId: string, pending: Promise<AgentResult>): void {
+		void pending.catch((error: unknown) => {
+			const errorName = error instanceof Error ? error.name.slice(0, 80) : "unknown";
+			try {
+				const agent = this.#store.getAgent(agentId);
+				const saved = this.#store.appendAudit({
+					agentId,
+					hostname: agent?.hostname ?? agentId,
+					eventType: "agent_manual_job_async_error",
+					severity: "high",
+					detailJson: JSON.stringify({ reqId, errorName, operatorAction: "Review durable Agent job status" }),
+					occurredAt: Date.now(),
+				});
+				void Promise.resolve()
+					.then(() => this.#onAlert(saved))
+					.catch(() => {
+						console.error("Manual Agent job alert delivery failed", reqId);
+					});
+			} catch {
+				console.error("Manual Agent job asynchronous error could not be audited", reqId, errorName);
+			}
+		});
+	}
+	#existingManualRequest(
+		agentId: string,
+		reqId: string,
+		requestedBy: string,
+		jobType: "sbom_collect" | "readonly_probe",
+		payload: Record<string, unknown>,
+	): ManualJobReceipt | undefined {
+		const existing = this.#manualAnyJob.get(reqId) as
+			| {
+					agent_id: string;
+					job_type: string;
+					payload_json: string;
+					payload_sha256: string;
+					requested_by: string;
+					manual_request: number;
+			  }
+			| undefined;
+		if (!existing) {
+			if (this.#manualAnyTombstone.get(reqId))
+				throw new ManualRequestConflictError("Manual requestId was retired; inspect the existing job evidence");
+			return undefined;
+		}
+		if (
+			existing.agent_id !== agentId ||
+			existing.job_type !== jobType ||
+			existing.requested_by !== requestedBy ||
+			existing.manual_request !== 1 ||
+			createHash("sha256").update(existing.payload_json, "utf8").digest("hex") !== existing.payload_sha256
+		)
+			throw new ManualRequestConflictError("Manual requestId conflicts with an existing Agent job");
+		let storedPayload: unknown;
+		try {
+			storedPayload = JSON.parse(existing.payload_json);
+		} catch {
+			throw new ManualRequestConflictError("Manual requestId has invalid stored payload evidence");
+		}
+		if (manualPayloadDigest(storedPayload) !== manualPayloadDigest(payload))
+			throw new ManualRequestConflictError("Manual requestId cannot be reused with different scan parameters");
+		return this.#manualReceipt(agentId, reqId, { ok: false });
+	}
+	collectSbom(
+		agentId: string,
+		requestedScopes: Scope[],
+		requestedBy: string,
+		timeoutMs?: number,
+		requestId?: string,
+	): Promise<ManualJobReceipt> {
 		if (
 			!this.#store.getAgent(agentId) ||
+			!requestedBy ||
+			requestedBy.length > 128 ||
+			hasUnsafeControlChar(requestedBy) ||
+			(requestId !== undefined && !REQUEST_ID_V4.test(requestId)) ||
 			requestedScopes.length < 1 ||
 			requestedScopes.length > scopes.size ||
 			new Set(requestedScopes).size !== requestedScopes.length ||
 			requestedScopes.some((scope) => !scopes.has(scope))
 		)
 			throw new Error("Invalid SBOM request");
-		return this.#gateway.collectSbom(agentId, requestedScopes, timeoutMs);
+		const reqId = requestId ?? randomUUID();
+		const prior = this.#existingManualRequest(agentId, reqId, requestedBy, "sbom_collect", {
+			scopes: requestedScopes,
+			timeoutMs: timeoutMs ?? DEFAULT_SBOM_REQUEST_MS,
+		});
+		if (prior) return Promise.resolve(prior);
+		const pending = this.#gateway.collectSbom(agentId, requestedScopes, timeoutMs, {
+			durable: true,
+			manualRequest: true,
+			reqId,
+			requestedBy,
+		});
+		this.#observeManualDispatch(agentId, reqId, pending);
+		const receipt = this.#manualReceipt(agentId, reqId, { ok: false });
+		return Promise.resolve(receipt);
 	}
 	executeReadonly(
 		agentId: string,
 		probeKey: ProbeKey,
 		params: Record<string, string | number | boolean | null>,
+		requestedBy: string,
 		timeoutMs?: number,
-	): Promise<AgentResult> {
-		if (!this.#store.getAgent(agentId) || !probeKeys.has(probeKey) || !validDetail(params))
+		requestId?: string,
+	): Promise<ManualJobReceipt> {
+		if (
+			!this.#store.getAgent(agentId) ||
+			!requestedBy ||
+			requestedBy.length > 128 ||
+			hasUnsafeControlChar(requestedBy) ||
+			(requestId !== undefined && !REQUEST_ID_V4.test(requestId)) ||
+			!probeKeys.has(probeKey) ||
+			!validDetail(params)
+		)
 			throw new Error("Invalid readonly probe");
-		return this.#gateway.executeReadOnly(agentId, probeKey, params, timeoutMs);
+		const reqId = requestId ?? randomUUID();
+		const effectiveTimeoutMs =
+			timeoutMs ??
+			(probeKey === "file_indicator_check" || probeKey === "config_audit" || probeKey === "software_inventory_search"
+				? DEFAULT_FULL_DISK_PROBE_MS
+				: DEFAULT_REQUEST_MS);
+		const prior = this.#existingManualRequest(agentId, reqId, requestedBy, "readonly_probe", {
+			probeKey,
+			params,
+			timeoutMs: effectiveTimeoutMs,
+		});
+		if (prior) return Promise.resolve(prior);
+		const pending = this.#gateway.executeReadOnly(agentId, probeKey, params, timeoutMs, {
+			durable: true,
+			manualRequest: true,
+			reqId,
+			requestedBy,
+		});
+		this.#observeManualDispatch(agentId, reqId, pending);
+		const receipt = this.#manualReceipt(agentId, reqId, { ok: false });
+		return Promise.resolve(receipt);
 	}
 	approveExit(input: { agentId: string; approvedBy: string; reason: string }) {
 		const grant = this.#exitAuth.approveOnline(input);

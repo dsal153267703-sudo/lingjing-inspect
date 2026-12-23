@@ -120,6 +120,50 @@ describe("agent WebSocket frames", () => {
 		expect(isAgentDownFrame({ t: "exit_grant_notice", authId: "a", expiresAt: 1, code: "12345678" })).toBe(false);
 		expect(encodeAgentFrame({ t: "ios", reqId: "r" }).ok).toBe(false);
 	});
+	it("accepts only structured read-only command templates, never a free-form shell command", () => {
+		const base = { t: "readonly_probe", reqId: "req-command", probeKey: "readonly_command", timeoutMs: 5000 };
+		const accepted = [
+			{ ...base, params: { commandId: "package_version", subject: "nginx" } },
+			{
+				...base,
+				params: {
+					commandId: "file_grep",
+					subject: "/etc/ssh/sshd_config",
+					pattern: "^PermitRootLogin\\s+no$",
+					expect: "must_match",
+				},
+			},
+			{
+				...base,
+				params: { commandId: "file_grep", subject: "C:\\Program Files\\Sentinel\\config.ini", pattern: "enabled" },
+			},
+		];
+		for (const frame of accepted) {
+			expect(isAgentDownFrame(frame)).toBe(true);
+			const encoded = encodeAgentFrame(frame);
+			expect(encoded.ok).toBe(true);
+			if (encoded.ok) expect(decodeAgentDownFrame(encoded.text)).toEqual(frame);
+		}
+		const rejected = [
+			{ commandId: "package_version", subject: "nginx", command: "cmd /c whoami" },
+			{ commandId: "package_version", subject: "nginx", executable: "cmd.exe" },
+			{ commandId: "package_version", subject: "nginx", args: ["--version"] },
+			{ commandId: "package_version", subject: "nginx", shell: true },
+			{ commandId: "package_version", subject: "nginx;whoami" },
+			{ commandId: "package_version", subject: "nginx.." },
+			{ commandId: "file_grep", subject: "relative/config.ini", pattern: "x" },
+			{ commandId: "file_grep", subject: "/etc/../secret", pattern: "x" },
+			{ commandId: "file_grep", subject: "/etc/nginx/conf..old.conf", pattern: "x" },
+			{ commandId: "file_grep", subject: "/etc/*.conf", pattern: "x" },
+			{ commandId: "file_grep", subject: "/etc/ssh/sshd_config" },
+			{ commandId: "file_grep", subject: "/etc/ssh/sshd_config", pattern: "x", shell: "cmd.exe" },
+			{ commandId: "file_grep", subject: "/etc/ssh/sshd_config", expect: "execute" },
+		];
+		for (const params of rejected) {
+			expect(isAgentDownFrame({ ...base, params })).toBe(false);
+			expect(encodeAgentFrame({ ...base, params }).ok).toBe(false);
+		}
+	});
 
 	it("enforces 8 MiB before JSON parse or send", () => {
 		expect(encodeFrame({ text: "x".repeat(DEVICE_MAX_FRAME_BYTES) }).ok).toBe(false);

@@ -33,6 +33,8 @@ import type { ConsoleUserSession } from "../shell/navigation.js";
 type Evidence = "text" | "screenshot" | "command_output" | "file";
 type ProbeKey = ReadOnlyProbeKey;
 interface ProbeParams {
+	commandId?: "package_version" | "file_grep";
+	subject?: string;
 	service?: string;
 	config?: string;
 	pattern?: string;
@@ -66,9 +68,21 @@ interface ExtractedNotice {
 	deadlineAt: string | null;
 	checklistItems: Array<ChecklistDraft & { suggestedProbeKey?: string; suggestedProbeParams?: ProbeParams }>;
 }
+interface LlmCheckpointItem {
+	id: string;
+	taskKind: "notice_extract" | "campaign_match" | "campaign_triage" | "campaign_report";
+	targetId: string;
+	status: string;
+	totalUnits: number;
+	completedUnits: number;
+	lastError: string | null;
+}
+
 interface NoticeCreated {
-	record: { id: string };
-	extracted: ExtractedNotice;
+	record: { id: string; parse_status?: string };
+	extracted: ExtractedNotice | null;
+	pendingLlm?: boolean;
+	checkpoint?: LlmCheckpointItem;
 	ruleAdjustments?: {
 		noticeFilename: string;
 		created: Array<{ id: string; title: string }>;
@@ -146,6 +160,41 @@ interface AutoInspectReport {
 	details: AutoInspectSystemOutcome[];
 }
 const probeKeys = new Set<ProbeKey>(ALL_PROBE_OPTIONS.map((item) => item.value));
+const safePackageSubject = /^[A-Za-z0-9][A-Za-z0-9+._-]{0,127}$/;
+const readonlyFileRoots = ["/etc/", "/opt/", "/srv/", "/usr/local/", "/var/www/"];
+const readonlyWindowsFileRoots = ["c:\\programdata\\", "c:\\program files\\", "c:\\program files (x86)\\"];
+const safeConfigFilename =
+	/^(?:[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.(?:conf|cfg|ini|xml|yml|yaml|properties|txt|json|toml|config|defs)|os-release|sshd_config)$/i;
+const deniedSensitivePath =
+	/(^|[\\/._-])(shadow|gshadow|id_rsa|id_ed25519|id_ecdsa|id_dsa|htpasswd|netrc|pgpass|credentials?|secrets?|master\.key|private|ntds\.dit|sam|security|truststore|keytab|wallet)([\\/._-]|$)|\.(key|pem|pfx|p12|p8|ppk|jks|keystore|kdbx|kdb|keytab|env)$/i;
+
+function isApprovedReadonlyFile(path: string): boolean {
+	if (
+		!path ||
+		path.length > 512 ||
+		[...path].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) ||
+		/[<>|;&`$%]/.test(path) ||
+		deniedSensitivePath.test(path)
+	)
+		return false;
+	if (path.includes("//") || path.includes("\\\\") || path.split(/[\\/]/).some((part) => part === "." || part === ".."))
+		return false;
+	if (
+		!readonlyFileRoots.some((root) => path.startsWith(root)) &&
+		!readonlyWindowsFileRoots.some((root) => path.toLowerCase().startsWith(root))
+	)
+		return false;
+	return safeConfigFilename.test(path.split(/[\\/]/).at(-1) ?? "");
+}
+
+function normalizeReadonlyCommandParams(params: ProbeParams | undefined): ProbeParams {
+	return {
+		...(params?.commandId !== undefined ? { commandId: params.commandId } : {}),
+		...(params?.subject !== undefined ? { subject: params.subject } : {}),
+		...(params?.pattern !== undefined ? { pattern: params.pattern } : {}),
+		...(params?.expect !== undefined ? { expect: params.expect } : {}),
+	};
+}
 const serviceAliasSet = new Set(SERVICE_VERSION_OPTIONS.map((item) => item.value));
 const configGrepSet = new Set(CONFIG_GREP_OPTIONS.map((item) => item.value));
 const fileRootSet = new Set(FILE_INDICATOR_ROOT_OPTIONS.map((item) => item.value));
@@ -171,7 +220,14 @@ export function noticeChecklistDraft(extracted: ExtractedNotice): ChecklistDraft
 			requiredEvidence: item.requiredEvidence,
 			...(item.mappedRuleId ? { mappedRuleId: item.mappedRuleId } : {}),
 			...(validKey ? { probeKey: validKey } : {}),
-			...(validKey && item.suggestedProbeParams ? { probeParams: item.suggestedProbeParams } : {}),
+			...(validKey && item.suggestedProbeParams
+				? {
+						probeParams:
+							validKey === "readonly_command"
+								? normalizeReadonlyCommandParams(item.suggestedProbeParams)
+								: item.suggestedProbeParams,
+					}
+				: {}),
 		};
 	});
 }
@@ -203,10 +259,157 @@ export function validateChecklistDrafts(items: ChecklistDraft[]): void {
 			(!fileRootSet.has(item.probeParams?.root ?? "") || !item.probeParams?.filename?.trim())
 		)
 			throw new Error("漏洞文件特征核查探针须指定白名单目录和文件名通配符");
+		if (item.probeKey === "readonly_command") {
+			const params = item.probeParams;
+			if (params?.commandId === "package_version") {
+				if (
+					Object.keys(params).some((key) => key !== "commandId" && key !== "subject") ||
+					!safePackageSubject.test(params.subject ?? "")
+				)
+					throw new Error("只读包版本模板只能填写单个合法包名，不能包含命令或额外参数");
+			} else if (params?.commandId === "file_grep") {
+				if (
+					Object.keys(params).some((key) => !["commandId", "subject", "pattern", "expect"].includes(key)) ||
+					!isApprovedReadonlyFile(params.subject ?? "") ||
+					!params.pattern ||
+					params.pattern.length > 128 ||
+					(params.expect !== undefined && !["must_match", "must_not_match", "report_only"].includes(params.expect))
+				)
+					throw new Error("只读文件匹配模板须指定允许目录下的配置文件、1–128 字符模式与合规预期");
+				try {
+					new RegExp(params.pattern);
+				} catch {
+					throw new Error("只读文件匹配模式不是有效正则表达式");
+				}
+			} else {
+				throw new Error("只读命令模板只能选择包版本或配置文件匹配，不接收自由命令");
+			}
+		}
 	}
 }
 
-export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undefined } = {}) {
+export function approvalForFileContentProbe(
+	items: ChecklistDraft[],
+	role: ConsoleUserSession["role"] | undefined,
+	confirmed: boolean,
+): boolean {
+	if (!items.some((item) => item.probeKey === "readonly_command" && item.probeParams?.commandId === "file_grep"))
+		return false;
+	if (role !== "admin") throw new Error("读取终端配置文件内容的探针仅允许管理员审核批准");
+	if (!confirmed) throw new Error("请管理员逐项审核文件路径与匹配模式，并显式确认只读文件内容采集");
+	return true;
+}
+
+export function FileContentProbeApprovalControl(props: {
+	visible: boolean;
+	userRole: ConsoleUserSession["role"] | undefined;
+	approved: boolean;
+	onChange: (approved: boolean) => void;
+}) {
+	if (!props.visible) return null;
+	if (props.userRole !== "admin")
+		return <Alert type="warning" showIcon title="配置文件内容采集需管理员审核，当前账号不能批准或下发此类探针" />;
+	return (
+		<Checkbox
+			aria-label="管理员批准只读配置文件内容采集"
+			checked={props.approved}
+			onChange={(event) => props.onChange(event.target.checked)}
+		>
+			我已逐项审核配置文件绝对路径、匹配模式与合规预期，批准本次只读内容采集
+		</Checkbox>
+	);
+}
+
+export function ReadonlyCommandFields(props: {
+	index: number;
+	params: ProbeParams | undefined;
+	onChange: (params: ProbeParams) => void;
+}) {
+	const { index, params, onChange } = props;
+	return (
+		<Space orientation="vertical" style={{ width: "100%" }}>
+			<Alert
+				type="warning"
+				showIcon
+				title="AI 仅建议受限只读模板；管理人员审核字段后，服务端与 Agent 将再次按白名单校验，不接收自由 Shell 命令"
+			/>
+			<Select
+				aria-label={`检查项${index + 1}只读命令模板`}
+				style={{ minWidth: 260 }}
+				value={params?.commandId ?? "package_version"}
+				options={[
+					{ value: "package_version", label: "查询已安装软件包版本" },
+					{ value: "file_grep", label: "只读匹配指定配置文件" },
+				]}
+				onChange={(commandId: "package_version" | "file_grep") =>
+					onChange(
+						commandId === "package_version"
+							? { commandId, subject: "" }
+							: { commandId, subject: "", pattern: "", expect: "report_only" },
+					)
+				}
+			/>
+			{params?.commandId === "package_version" ? (
+				<Input
+					aria-label={`检查项${index + 1}软件包名`}
+					placeholder="单个包名，例如 openssl；不能填写命令、参数或管道"
+					maxLength={128}
+					value={params.subject ?? ""}
+					onChange={(event) => onChange({ commandId: "package_version", subject: event.target.value })}
+				/>
+			) : null}
+			{params?.commandId === "file_grep" ? (
+				<Space wrap style={{ width: "100%" }}>
+					<Input
+						aria-label={`检查项${index + 1}配置文件绝对路径`}
+						style={{ minWidth: 320 }}
+						placeholder="例如 /etc/ssh/sshd_config；仅允许指定目录中的配置文件"
+						maxLength={512}
+						value={params.subject ?? ""}
+						onChange={(event) =>
+							onChange({
+								commandId: "file_grep",
+								subject: event.target.value,
+								pattern: params.pattern ?? "",
+								expect: params.expect ?? "report_only",
+							})
+						}
+					/>
+					<Input
+						aria-label={`检查项${index + 1}只读匹配模式`}
+						style={{ minWidth: 240 }}
+						placeholder="只读正则模式（1–128 字符）"
+						maxLength={128}
+						value={params.pattern ?? ""}
+						onChange={(event) =>
+							onChange({
+								commandId: "file_grep",
+								subject: params.subject ?? "",
+								pattern: event.target.value,
+								expect: params.expect ?? "report_only",
+							})
+						}
+					/>
+					<Select
+						aria-label={`检查项${index + 1}只读匹配预期`}
+						style={{ minWidth: 160 }}
+						value={params.expect ?? "report_only"}
+						options={[
+							{ value: "must_match", label: "必须匹配" },
+							{ value: "must_not_match", label: "禁止匹配" },
+							{ value: "report_only", label: "仅采集证据" },
+						]}
+						onChange={(expect: "must_match" | "must_not_match" | "report_only") =>
+							onChange({ commandId: "file_grep", subject: params.subject ?? "", pattern: params.pattern ?? "", expect })
+						}
+					/>
+				</Space>
+			) : null}
+		</Space>
+	);
+}
+
+export function CampaignsPage(props: { currentUser?: ConsoleUserSession | undefined } = {}) {
 	const [campaigns, setCampaigns] = useState<Campaign[]>([]);
 	const [systems, setSystems] = useState<BusinessSystem[]>([]);
 	const [selected, setSelected] = useState<string>("");
@@ -222,17 +425,26 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 	const [dispatches, setDispatches] = useState<CampaignDispatch[]>([]);
 	const [links, setLinks] = useState<DispatchResult[]>([]);
 	const [autoReport, setAutoReport] = useState<AutoInspectReport | null>(null);
+	const [pausedCheckpoints, setPausedCheckpoints] = useState<LlmCheckpointItem[]>([]);
 	const [autoRunOnCreate, setAutoRunOnCreate] = useState(true);
+	const [fileContentApproved, setFileContentApproved] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
+	const hasFileContentProbe = items.some(
+		(item) => item.probeKey === "readonly_command" && item.probeParams?.commandId === "file_grep",
+	);
 
 	const refresh = useCallback(async (): Promise<void> => {
-		const [campaignReply, systemReply] = await Promise.all([
+		const [campaignReply, systemReply, cpReply] = await Promise.all([
 			apiJson<{ campaigns: Campaign[] }>("/api/campaigns"),
 			apiJson<{ systems: BusinessSystem[] }>("/api/inventory/systems?limit=200"),
+			apiJson<{ checkpoints: LlmCheckpointItem[] }>("/api/llm/checkpoints?status=paused_llm_offline").catch(() => ({
+				checkpoints: [] as LlmCheckpointItem[],
+			})),
 		]);
 		setCampaigns(campaignReply.campaigns);
 		setSystems(systemReply.systems);
+		setPausedCheckpoints(cpReply.checkpoints ?? []);
 	}, []);
 	async function loadDetail(id: string): Promise<void> {
 		if (id !== selected) {
@@ -255,6 +467,7 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 	async function upload(file: File): Promise<void> {
 		setBusy(true);
 		setError("");
+		setFileContentApproved(false);
 		try {
 			if (!/\.(?:docx|pdf)$/i.test(file.name)) throw new Error("仅支持 .docx 或 .pdf 排查通知");
 			const created = await apiJson<NoticeCreated>("/api/notices", {
@@ -264,18 +477,64 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 			});
 			setNotice(created);
 			setUploadedFile({ name: file.name, size: file.size });
-			setItems(noticeChecklistDraft(created.extracted));
-			setTitle(created.extracted.title);
-			setRiskType(created.extracted.riskTypes[0] ?? "专项排查");
-			setScope(created.extracted.scopeDescription);
-			setDeadline(created.extracted.deadlineAt ? dayjs(created.extracted.deadlineAt).format("YYYY-MM-DDTHH:mm") : "");
+			if (created.extracted) {
+				setItems(noticeChecklistDraft(created.extracted));
+				setTitle(created.extracted.title);
+				setRiskType(created.extracted.riskTypes[0] ?? "专项排查");
+				setScope(created.extracted.scopeDescription);
+				setDeadline(created.extracted.deadlineAt ? dayjs(created.extracted.deadlineAt).format("YYYY-MM-DDTHH:mm") : "");
+			} else {
+				setItems([]);
+				await refresh();
+			}
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : "通知拆解失败");
 		} finally {
 			setBusy(false);
 		}
 	}
+	async function resumeNotice(noticeId: string): Promise<void> {
+		setBusy(true);
+		setError("");
+		setFileContentApproved(false);
+		try {
+			const resumed = await postJson<NoticeCreated>(`/api/notices/${encodeURIComponent(noticeId)}/resume`, {});
+			setNotice(resumed);
+			if (resumed.extracted) {
+				setItems(noticeChecklistDraft(resumed.extracted));
+				setTitle(resumed.extracted.title);
+				setRiskType(resumed.extracted.riskTypes[0] ?? "专项排查");
+				setScope(resumed.extracted.scopeDescription);
+				setDeadline(resumed.extracted.deadlineAt ? dayjs(resumed.extracted.deadlineAt).format("YYYY-MM-DDTHH:mm") : "");
+			}
+			await refresh();
+		} catch (cause) {
+			setError(cause instanceof Error ? cause.message : "断点续跑通知拆解失败");
+		} finally {
+			setBusy(false);
+		}
+	}
+	async function resumeCheckpoint(cp: LlmCheckpointItem): Promise<void> {
+		if (cp.taskKind === "notice_extract") {
+			await resumeNotice(cp.targetId);
+			return;
+		}
+		setBusy(true);
+		setError("");
+		try {
+			await postJson(`/api/llm/checkpoints/${encodeURIComponent(cp.id)}/resume`, {});
+			await refresh();
+			if (selected && selected === cp.targetId) {
+				await loadDetail(selected);
+			}
+		} catch (cause) {
+			setError(cause instanceof Error ? cause.message : "断点续跑失败");
+		} finally {
+			setBusy(false);
+		}
+	}
 	function editItem(index: number, patch: Partial<ChecklistDraft>): void {
+		setFileContentApproved(false);
 		setItems((previous) => previous.map((item, position) => (position === index ? { ...item, ...patch } : item)));
 	}
 	async function createCampaign(): Promise<void> {
@@ -285,6 +544,7 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 			const deadlineAt = new Date(deadline).getTime();
 			if (!Number.isFinite(deadlineAt) || deadlineAt <= Date.now()) throw new Error("请填写未来的排查截止时间");
 			validateChecklistDrafts(items);
+			const approveFileContentProbe = approvalForFileContentProbe(items, props.currentUser?.role, fileContentApproved);
 			const created = await postJson<{
 				campaign: Campaign;
 				autoInspect?: AutoInspectReport | null;
@@ -297,6 +557,7 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 				deadlineAt,
 				checklistItems: items,
 				autoInspect: autoRunOnCreate,
+				...(approveFileContentProbe ? { approveFileContentProbe: true } : {}),
 			});
 			await refresh();
 			await loadDetail(created.campaign.id);
@@ -391,6 +652,37 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 				]}
 			/>
 			{error ? <Alert type="error" showIcon title={error} /> : null}
+			{pausedCheckpoints.length > 0 ? (
+				<Alert
+					type="warning"
+					showIcon
+					title={`有 ${pausedCheckpoints.length} 项大模型断联任务待续跑（已提交批次已落盘，未提交调用可能重试）`}
+					description={
+						<Space orientation="vertical" size={6} style={{ width: "100%", marginTop: 4 }}>
+							{pausedCheckpoints.slice(0, 5).map((cp) => (
+								<Space key={cp.id} wrap size={8}>
+									<Tag color="gold">
+										{cp.taskKind === "notice_extract"
+											? "通知拆解"
+											: cp.taskKind === "campaign_match"
+												? "资产语义匹配"
+												: cp.taskKind === "campaign_triage"
+													? "误报/漏报复核"
+													: "归档报告摘要"}
+									</Tag>
+									<Typography.Text>
+										进度 {cp.completedUnits}/{cp.totalUnits}
+										{cp.lastError ? ` · ${cp.lastError}` : ""}
+									</Typography.Text>
+									<Button size="small" type="primary" disabled={busy} onClick={() => void resumeCheckpoint(cp)}>
+										大模型恢复后一键续跑
+									</Button>
+								</Space>
+							))}
+						</Space>
+					}
+				/>
+			) : null}
 			<Card title="1. 上传 Word / PDF 排查通知" extra={busy ? <Spin size="small" /> : null}>
 				<UploadDropzone
 					title="拖拽排查通知文件到此处，或点击选择文件"
@@ -405,7 +697,20 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 					statusHint={notice ? "已完成拆解" : undefined}
 					onSelectFile={(file) => void upload(file)}
 				/>
-				{notice ? (
+				{notice?.pendingLlm ? (
+					<Alert
+						type="warning"
+						showIcon
+						style={{ marginTop: 12 }}
+						title="大模型当前断联，通知原文已安全落盘并保留原始上传先后顺序"
+						description="无需重新上传文件；模型恢复后从已提交断点继续，未提交的模型请求可能重新调用，并沿用原始上传时间戳参与规则优先级合并。"
+						action={
+							<Button size="small" type="primary" disabled={busy} onClick={() => void resumeNotice(notice.record.id)}>
+								大模型恢复后一键续跑
+							</Button>
+						}
+					/>
+				) : notice?.extracted ? (
 					<Alert
 						type="success"
 						showIcon
@@ -445,7 +750,7 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 					/>
 				) : null}
 			</Card>
-			{notice ? (
+			{notice?.extracted ? (
 				<Card title="2. 在线微调检查清单">
 					<Space orientation="vertical" style={{ width: "100%" }}>
 						<Input
@@ -539,11 +844,23 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 												index,
 												value === "none"
 													? { probeKey: undefined, probeParams: undefined, mappedRuleId: undefined }
-													: { probeKey: value, probeParams: {}, mappedRuleId: undefined },
+													: {
+															probeKey: value,
+															probeParams:
+																value === "readonly_command" ? { commandId: "package_version", subject: "" } : {},
+															mappedRuleId: undefined,
+														},
 											)
 										}
 										options={probeOptions}
 									/>
+									{item.probeKey === "readonly_command" ? (
+										<ReadonlyCommandFields
+											index={index}
+											params={item.probeParams}
+											onChange={(probeParams) => editItem(index, { probeParams })}
+										/>
+									) : null}
 									{item.probeKey === "software_inventory_search" ? (
 										<Space wrap style={{ width: "100%" }}>
 											<Input
@@ -718,7 +1035,10 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 										size="small"
 										danger
 										disabled={items.length <= 1}
-										onClick={() => setItems((previous) => previous.filter((_, position) => position !== index))}
+										onClick={() => {
+											setFileContentApproved(false);
+											setItems((previous) => previous.filter((_, position) => position !== index));
+										}}
 									>
 										移除检查项
 									</Button>
@@ -728,12 +1048,13 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 						<Space wrap align="center">
 							<Button
 								disabled={items.length >= 200}
-								onClick={() =>
+								onClick={() => {
+									setFileContentApproved(false);
 									setItems((previous) => [
 										...previous,
 										{ title: "", category: "主机", requirement: "", fillGuide: "", requiredEvidence: "text" },
-									])
-								}
+									]);
+								}}
 							>
 								添加检查项
 							</Button>
@@ -741,6 +1062,12 @@ export function CampaignsPage(_props: { currentUser?: ConsoleUserSession | undef
 								创建专项后立即自动控制对应在线服务器执行终端核查（含 Fat JAR / 中间件 / 框架 / 补丁 / 基线）
 							</Checkbox>
 						</Space>
+						<FileContentProbeApprovalControl
+							visible={hasFileContentProbe}
+							userRole={props.currentUser?.role}
+							approved={fileContentApproved}
+							onChange={setFileContentApproved}
+						/>
 						<Button type="primary" loading={busy} onClick={() => void createCampaign()}>
 							{autoRunOnCreate ? "创建排查专项并自动下发核查" : "创建排查专项"}
 						</Button>
