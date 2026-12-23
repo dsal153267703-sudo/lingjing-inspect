@@ -473,7 +473,9 @@ cd apps/agent && go test -mod=vendor -count=1 ./...
 
 ## 8. 版本迭代记录（Changelog）
 
-### `v1.2.0`（本地开发候选；尚未完成实机验收与 GitHub Release）
+### `v1.2.0`（[开发候选分支](https://github.com/dsal153267703-sudo/lingjing-inspect/tree/candidate/v1.2.0-resilience)；尚未合入 `main` 或发布正式 Release）
+
+- **管理端文档与终端执行边界**：Word/PDF 原件由管理端保存并交给已配置的内网模型解析；模型提出检查项，管理员批准后仅向 Agent 下发 `reqId`、受限只读探针键和参数。Agent 在本机静默检查文件、组件或版本，不接收通知原件、自由 Shell 命令或任意可执行文件路径；超时、输出和可读目录均受限。
 
 - **大模型断联工作单元续跑（四角色全链路）**：
   - 新增持久化 SQLite 表 `llm_task_checkpoints` 与断点存储引擎（`apps/server/src/llm/checkpoint-store.ts`），并为 `LlmClient` 增加瞬断网络错误自动识别与指数退避重试（每轮独立超时信号，兼容调用方取消信号）。
@@ -483,10 +485,15 @@ cd apps/agent && go test -mod=vendor -count=1 ./...
   - 服务端新增持久化 `agent_jobs` 队列（`apps/server/src/endpoint/agent-job-store.ts`），支持离线任务自动入队、重连后顺序自动下发、端到端 SHA-256 逐字节校验、幂等去重（`accepted` / `duplicate` / `rejected`）以及重连执行/提交前的 RBAC 与绑定关系二次复验（越权自动置 `cancelled_revoked`）。
   - 客户端新增纯 Go `joboutbox`（受限权限、`fsync`、原子发布，容量封顶 64 项 / 128 MiB 序列化数据，单条原始结果上限 32 MiB）；容量或 I/O 失败时不得驱逐未确认结果。重连补传同一 `reqId`，仅在业务入库完成且收到匹配 SHA-256 的 `accepted` / `duplicate` 回执后清理本地缓存；拒绝回执须留证人工处理。
   - Go / TypeScript 线缆协议对称升级（`result` 增补 `sha256` / `jobKind`，新增下行 `job_ack` 帧），并在「灵镜探针」列表展示每台终端的「待续传任务 N 项」状态徽标。
+  - 手动探针与系统级 SBOM 采集先持久入队、返回 HTTP `202` 和 `reqId`；可按权限查询状态与原始证据。前端把「已排队」和「已完成」明确分开，并复用 `requestId` 处理不确定的网络重试；超出 32 MiB 的 SBOM 显式记录可重放的失败结果，不伪报成功。
+  - SBOM 库存变更与不可改的任务阶段凭证（`reqId`、请求/结果 SHA-256）在同一 SQLite 事务提交。管理端重启发现阶段已提交而任务未结束时追加高危待对账审计；同任务不同字节拒绝覆盖，未完成时不发送成功 ACK。旧版缺少任务顺序元数据的结果须人工对账。
+  - 收紧共管 Agent 的任务列表、单条查询和证据下载权限；发起人权限撤销后停止后续业务写入。连续离线 SBOM 任务按顺序处理，避免新排队任务反过来阻塞旧任务。
 - **运行框架零停服版本线索与证据分级**：
   - 不停止、重启或注入业务进程；只读关联 Linux/麒麟 `/proc/<pid>/maps`、`/proc/<pid>/fd` 与 Java 启动参数中的 JAR/WAR/EAR 构件，读取其元数据；另关联 Windows IIS 站点配置、Python/Node/PHP 安装清单及 Go `debug/buildinfo`。这些来源不能单独证明进程内实际加载版本。
   - 新增 24 类框架别名；进程信息和构件元数据可读时输出 `running_artifact`、PID、进程名、构件路径与来源。这是运行进程关联的版本候选，不等同内存已加载版本；证据不足时输出待复核，不能自动判安全。
+  - 多个进程共享构件目录时分别保留 PID 证据；未知框架（如 Quarkus、Micronaut）或采集不完整时不因空结果自动判安全。版本探针不执行 PATH 或应用可写目录中的同名程序；无法取得可信版本证据时保留 `NA` 和失败原因，业务服务不中断。
 - **版本号准备至 `1.2.0`**：源码中的前后端与安装脚本版本号已更新；三平台真实安装、断线重放及框架版本实机验收完成前，不标为正式可交付 GitHub Release。
+- **本轮验收边界**：本机 `npm run check` 通过（服务端 370 项测试），全量 Vitest 409 项测试通过，Go 测试、`go vet`、三平台零 CGO 交叉构建和离线自检均通过。Windows／麒麟 VM 的真实安装→管理端下发→Agent 扫描→断网及重启复测、客体性能和历史数据对账尚未完成；自动化结果不能代替实机验收，也不承诺模型或远端任务严格「恰好一次」。详见 [候选版验收状态](https://github.com/dsal153267703-sudo/lingjing-inspect/blob/candidate/v1.2.0-resilience/docs/RELEASE_STATUS_1.2.0.md)。
 
 ### `v1.1.0`
 
