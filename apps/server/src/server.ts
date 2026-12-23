@@ -515,6 +515,7 @@ export function createManagerServer(
 		...(options.llm ? { llm: options.llm } : {}),
 	});
 	business = businessApi;
+	businessApi.reconcilePartialInventoryStages();
 
 	const handlePublic = async (
 		request: IncomingMessage,

@@ -1037,18 +1037,57 @@ export function createBusinessApi(options: BusinessApiOptions) {
 			remediation.applyDurableRetestResult(job, result);
 			return;
 		}
+		const stageId = `agent-job-inventory-stage:${job.id}`;
+		let stageDetail: string | null = null;
+		if (job.job_type === "sbom_collect" && result.ok) {
+			if (createHash("sha256").update(job.payload_json, "utf8").digest("hex") !== job.payload_sha256)
+				throw new Error("Durable SBOM request payload integrity is unproven");
+			if (createHash("sha256").update(result.data).digest("hex") !== result.sha256)
+				throw new Error("Durable SBOM result SHA-256 is unproven");
+			stageDetail = JSON.stringify({
+				reqId: job.id,
+				resultSha256: result.sha256,
+				payloadSha256: job.payload_sha256,
+				agentId: job.agent_id,
+				systemId: job.system_id,
+				campaignId: job.campaign_id,
+				jobCreatedAt: job.created_at,
+			});
+		}
+		const previousStage = options.agentStore.getAudit(stageId);
 		let inventoryCommitted = false;
 		try {
+			if (
+				previousStage &&
+				(previousStage.eventType !== "agent_job_inventory_staged" ||
+					previousStage.agentId !== job.agent_id ||
+					stageDetail === null ||
+					previousStage.detailJson !== stageDetail)
+			)
+				throw new Error("Durable SBOM inventory stage conflicts with the original reqId/SHA receipt");
 			await dispatch.applyDurableJobResult(job, result, {
 				assertAuthorized: () => {
 					if (!authorizeJobReplay(job)) throw new Error("Agent job authorization changed before business commit");
+				},
+				commitInventoryStage: () => {
+					if (stageDetail === null) throw new Error("Durable SBOM inventory receipt is missing a verified result");
+					if (previousStage) return;
+					options.agentStore.appendAudit({
+						id: stageId,
+						agentId: job.agent_id,
+						hostname: options.agentStore.getAgent(job.agent_id)?.hostname ?? job.agent_id,
+						eventType: "agent_job_inventory_staged",
+						severity: "info",
+						detailJson: stageDetail,
+						occurredAt: Date.now(),
+					});
 				},
 				onInventoryCommitted: () => {
 					inventoryCommitted = true;
 				},
 			});
 		} catch (error) {
-			if (inventoryCommitted && !options.agentStore.getAudit(`agent-job-partial:${job.id}`)) {
+			if ((inventoryCommitted || previousStage) && !options.agentStore.getAudit(`agent-job-partial:${job.id}`)) {
 				options.agentStore.appendAudit({
 					id: `agent-job-partial:${job.id}`,
 					agentId: job.agent_id,
@@ -1068,6 +1107,85 @@ export function createBusinessApi(options: BusinessApiOptions) {
 			}
 			throw error;
 		}
+	}
+	/** Startup-only detection: a committed inventory stage is not proof of matching or the final Agent ACK. */
+	function reconcilePartialInventoryStages(): number {
+		const rows = options.db
+			.prepare(`SELECT j.id AS id,j.agent_id AS agentId,j.system_id AS systemId,
+				j.campaign_id AS campaignId,j.payload_sha256 AS payloadSha256,
+				j.created_at AS jobCreatedAt,a.event_type AS stageType,a.detail_json AS stageDetail,'active' AS source
+				FROM agent_jobs j JOIN agent_audit_events a ON a.id='agent-job-inventory-stage:' || j.id
+				WHERE j.job_type='sbom_collect' AND j.business_committed_at=0
+				UNION ALL
+				SELECT t.id AS id,t.agent_id AS agentId,t.system_id AS systemId,
+				t.campaign_id AS campaignId,t.payload_sha256 AS payloadSha256,
+				t.created_at AS jobCreatedAt,a.event_type AS stageType,a.detail_json AS stageDetail,'retired' AS source
+				FROM agent_job_tombstones t JOIN agent_audit_events a ON a.id='agent-job-inventory-stage:' || t.id
+				WHERE t.job_type='sbom_collect' AND t.prior_business_committed_at=0`)
+			.all() as Array<{
+			id: string;
+			agentId: string;
+			systemId: string | null;
+			campaignId: string | null;
+			payloadSha256: string;
+			jobCreatedAt: number;
+			stageType: string;
+			stageDetail: string;
+			source: string;
+		}>;
+		let newlyFlagged = 0;
+		for (const row of rows) {
+			const partialId = `agent-job-partial:${row.id}`;
+			if (options.agentStore.getAudit(partialId)) continue;
+			let resultSha256 = "";
+			let stageIntegrityValid = false;
+			try {
+				const detail: unknown = JSON.parse(row.stageDetail);
+				if (
+					detail &&
+					typeof detail === "object" &&
+					"reqId" in detail &&
+					"resultSha256" in detail &&
+					"payloadSha256" in detail &&
+					"agentId" in detail &&
+					"systemId" in detail &&
+					"campaignId" in detail &&
+					"jobCreatedAt" in detail
+				) {
+					resultSha256 = typeof detail.resultSha256 === "string" ? detail.resultSha256 : "";
+					stageIntegrityValid =
+						row.stageType === "agent_job_inventory_staged" &&
+						detail.reqId === row.id &&
+						/^[0-9a-f]{64}$/.test(resultSha256) &&
+						detail.payloadSha256 === row.payloadSha256 &&
+						detail.agentId === row.agentId &&
+						detail.systemId === row.systemId &&
+						detail.campaignId === row.campaignId &&
+						detail.jobCreatedAt === row.jobCreatedAt;
+				}
+			} catch {
+				// Preserve the immutable stage and flag malformed evidence for manual review.
+			}
+			options.agentStore.appendAudit({
+				id: partialId,
+				agentId: row.agentId,
+				hostname: options.agentStore.getAgent(row.agentId)?.hostname ?? row.agentId,
+				eventType: "agent_job_partial_business_commit",
+				severity: "high",
+				detailJson: JSON.stringify({
+					reqId: row.id,
+					resultSha256,
+					systemId: row.systemId,
+					campaignId: row.campaignId,
+					stageIntegrityValid,
+					source: row.source,
+					operatorAction: "Inventory stage committed without a final business receipt; replay or reconcile before ACK",
+				}),
+				occurredAt: Date.now(),
+			});
+			newlyFlagged += 1;
+		}
+		return newlyFlagged;
 	}
 	function scopedProgress(
 		principal: AuthPrincipal,
@@ -3559,6 +3677,7 @@ export function createBusinessApi(options: BusinessApiOptions) {
 		canManageSystem,
 		authorizeJobReplay,
 		applyDurableJobResult,
+		reconcilePartialInventoryStages,
 		enrichPrincipalScope,
 		close: () => remediation.close(),
 		inventory,

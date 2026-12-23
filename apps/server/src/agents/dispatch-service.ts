@@ -1285,7 +1285,11 @@ export class DispatchService {
 	async applyDurableJobResult(
 		job: AgentJob,
 		result: AgentRequestResult & { sha256: string },
-		guard: { assertAuthorized?: () => void; onInventoryCommitted?: () => void } = {},
+		guard: {
+			assertAuthorized?: () => void;
+			commitInventoryStage?: () => void;
+			onInventoryCommitted?: () => void;
+		} = {},
 	): Promise<void> {
 		guard.assertAuthorized?.();
 		if (job.job_type === "sbom_collect") {
@@ -1302,6 +1306,10 @@ export class DispatchService {
 				scopes,
 				data: result.data,
 				allowedSources: remainingSources,
+				beforeInventoryCommit: () => {
+					guard.assertAuthorized?.();
+					guard.commitInventoryStage?.();
+				},
 			});
 			guard.onInventoryCommitted?.();
 			guard.assertAuthorized?.();

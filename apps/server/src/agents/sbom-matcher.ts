@@ -1096,6 +1096,8 @@ export function ingestAgentSbomPayload(options: {
 	data: Buffer;
 	/** Only these requested source families may be changed by a stale durable replay. */
 	allowedSources?: ReadonlySet<string>;
+	/** Synchronous receipt write in the same SQLite SAVEPOINT as inventory changes. Never await here. */
+	beforeInventoryCommit?: () => void;
 }): SbomComponent[] {
 	const { inventory, systemId, agentId, scopes, data } = options;
 	if (!inventory.getSystem(systemId) || !allAssets(inventory, systemId).some((asset) => asset.agentId === agentId))
@@ -1133,6 +1135,7 @@ export function ingestAgentSbomPayload(options: {
 			if (prior.agentId === agentId && collectedSources.has(prior.source) && !currentIds.has(prior.id))
 				inventory.deleteComponent(prior.id);
 		}
+		options.beforeInventoryCommit?.();
 		return current;
 	});
 }
