@@ -1,5 +1,9 @@
 # 灵镜智查（LingJing Inspect）
 
+<p align="center">
+  <img src="docs/brand/lingjing-inspect-logo-v3.png" width="600" alt="灵镜智查（LingJing Inspect）红眼机械哨兵标志">
+</p>
+
 > **政企内网 AI 安全排查闭环管理平台 & 跨平台「灵镜探针（LingJing Agent）」只读终端检查系统**
 >
 > 全链路零公网依赖 · 确定性规则引擎 + 四角色私有 LLM 协同 · EDR 级后台静默全盘全路径只读核查 · Guard v2 双进程防强退与 8 位动态码授权退出
